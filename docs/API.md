@@ -54,6 +54,11 @@ reach the server", `es9p_authenticate_client` is "the operator would not accept
 this activation code", `es10b_load_bound_profile_package` is "the chip refused
 the profile, most likely out of space".
 
+Every lpac failure is also logged to the journal, as `lpac <command> failed
+(<errorCode>): <errorText> (<errorDetail>)` — the command words only
+(`profile download`), never the arguments, so an activation code does not end
+up in a log.
+
 `errorDetail` is absent when lpac reported no data. Failures raised by the
 service itself carry only `errorText`. Two generic errors can come back from any
 method taking parameters: `"Malformed json."` and `"Invalid parameters."`.

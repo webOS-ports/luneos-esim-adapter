@@ -520,7 +520,11 @@ static void test_lpac_error(TestFixture *f, gconstpointer data)
 	jvalue_ref obj;
 
 	test_lpac_output(NULL, -1, "euicc_init", "\"SCardTransmit\"");
+	/* and it is in the journal */
+	g_test_expect_message(NULL, G_LOG_LEVEL_WARNING,
+			"lpac chip info failed (-1): euicc_init (SCardTransmit)");
 	reply = test_call("getChipInfo", "{}");
+	g_test_assert_expected_messages();
 	obj = test_parse(reply);
 	g_assert(!test_bool(obj, "returnValue"));
 	g_assert_cmpint(test_int(obj, "errorCode"), ==, -1);
@@ -616,6 +620,30 @@ static void test_download(TestFixture *f, gconstpointer data)
 	g_assert_cmpstr(calls[0], ==, "ofono|profile download -s "
 			"smdp.example.com -m ABC-123 -c 0000");
 	g_strfreev(calls);
+}
+
+/*
+ * A refused download: the caller gets lpac's step and the SM-DP+'s reason,
+ * and so does the journal, without the activation code.
+ */
+static void test_download_refused(TestFixture *f, gconstpointer data)
+{
+	char *reply;
+	jvalue_ref obj;
+
+	test_lpac_output(NULL, -1, "es9p_authenticate_client",
+			"{\"subjectCode\":\"8.1\",\"reasonCode\":\"6.1\"}");
+	g_test_expect_message(NULL, G_LOG_LEVEL_WARNING,
+			"lpac profile download failed (-1): es9p_authenticate_client"
+			" ({\"reasonCode\":\"6.1\",\"subjectCode\":\"8.1\"})");
+	reply = test_call("downloadProfile", "{\"smdp\":\"smdp.example.com\","
+			"\"activationCode\":\"ABC-123\"}");
+	g_test_assert_expected_messages();
+	obj = test_parse(reply);
+	g_assert(!test_bool(obj, "returnValue"));
+	test_assert_string(obj, "errorText", "es9p_authenticate_client");
+	j_release(&obj);
+	g_free(reply);
 }
 
 static void test_download_no_confirmation(TestFixture *f, gconstpointer data)
@@ -997,6 +1025,7 @@ int main(int argc, char *argv[])
 	TEST_ADD("download", test_download, NULL);
 	TEST_ADD("download/no_confirmation", test_download_no_confirmation,
 			NULL);
+	TEST_ADD("download/refused", test_download_refused, NULL);
 	TEST_ADD("download/bad_params", test_download_bad_params, NULL);
 	TEST_ADD("nickname", test_nickname, NULL);
 	TEST_ADD("switch/enable", test_switch, "enable");

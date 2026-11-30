@@ -80,6 +80,10 @@ struct esim_request {
 	struct esim_service *service;
 	LSHandle *handle;
 	LSMessage *message;
+
+	/* For requests answered by lpac */
+	char **argv;			/* lpac's arguments */
+	lpac_result_cb done;		/* answers once lpac has finished */
 };
 
 static struct esim_request *esim_request_new(struct esim_service *service,
@@ -98,6 +102,7 @@ static struct esim_request *esim_request_new(struct esim_service *service,
 static void esim_request_free(struct esim_request *req)
 {
 	LSMessageUnref(req->message);
+	g_strfreev(req->argv);
 	g_free(req);
 }
 
@@ -398,14 +403,66 @@ static void esim_lpac_progress(const char *step, void *user_data)
 	j_release(&update);
 }
 
+/*
+ * Puts an lpac failure in the journal. Before this it reached only the
+ * caller, and the Settings page shows it on a status line that is gone
+ * once the page is: a failed download left nothing behind to read the
+ * SM-DP+'s reason from. Only lpac's command goes in - "profile download" -
+ * never its arguments, which can be an activation code.
+ */
+static void esim_lpac_log_failure(char **argv, int code, const char *message,
+						jvalue_ref result)
+{
+	const char *detail = NULL;
+	raw_buffer buf = { 0 };
+
+	if (jis_string(result)) {
+		buf = jstring_get_fast(result);
+	} else if (jis_valid(result) && !jis_null(result)) {
+		detail = jvalue_stringify(result);
+		buf = j_cstr_to_buffer(detail ? detail : "");
+	}
+
+	g_warning("lpac %s %s failed (%d): %s%s%.*s%s",
+			argv[0], argv[1] ? argv[1] : "", code,
+			message ? message : "no result",
+			buf.m_len ? " (" : "", (int) buf.m_len,
+			buf.m_str ? buf.m_str : "", buf.m_len ? ")" : "");
+}
+
+static void esim_lpac_finished(int code, const char *message,
+				jvalue_ref result, void *user_data)
+{
+	struct esim_request *req = user_data;
+
+	if (code != 0)
+		esim_lpac_log_failure(req->argv, code, message, result);
+
+	req->done(code, message, result, req);
+}
+
+/*
+ * Runs lpac for req; done answers it. On false, lpac could not be started
+ * and nothing has been answered.
+ */
+static bool esim_lpac_start(struct esim_request *req,
+				const char * const *argv, lpac_result_cb done,
+				bool with_progress)
+{
+	req->argv = g_strdupv((char **) argv);
+	req->done = done;
+
+	return lpac_run(argv, esim_lpac_finished,
+			with_progress ? esim_lpac_progress : NULL, req);
+}
+
 static bool esim_run_lpac(struct esim_service *service, LSHandle *handle,
 			LSMessage *message, const char * const *argv,
 			bool with_progress)
 {
 	struct esim_request *req = esim_request_new(service, handle, message);
 
-	if (!lpac_run(argv, esim_lpac_reply,
-			with_progress ? esim_lpac_progress : NULL, req)) {
+	if (!esim_lpac_start(req, argv, esim_lpac_reply, with_progress)) {
 		luna_service_message_reply_custom_error(handle, message,
 				"Could not run lpac");
 		esim_request_free(req);
@@ -628,7 +685,8 @@ static bool esim_profile_action(LSHandle *handle, LSMessage *message,
 						false);
 		} else {
 			req = esim_request_new(user_data, handle, message);
-			if (!lpac_run(argv, esim_switch_lpac_reply, NULL, req)) {
+			if (!esim_lpac_start(req, argv, esim_switch_lpac_reply,
+						false)) {
 				luna_service_message_reply_custom_error(handle,
 						message, "Could not run lpac");
 				esim_request_free(req);
