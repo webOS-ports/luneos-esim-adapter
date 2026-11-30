@@ -105,6 +105,7 @@ bool qr_scan_file(const char *path, qr_scan_cb cb, void *user_data)
 /*
  * Notes "<LPAC_APDU>|<args>" in calls, and "overlap" in overlap if
  * another lpac was running. The running directory exists while it runs.
+ * Prints out-once the first time, if there is one, and out after that.
  */
 static const char test_lpac_script[] =
 	"#!/bin/sh\n"
@@ -112,7 +113,8 @@ static const char test_lpac_script[] =
 	"mkdir \"$d/running\" 2>/dev/null || echo overlap >> \"$d/overlap\"\n"
 	"printf '%s|%s\\n' \"$LPAC_APDU\" \"$*\" >> \"$d/calls\"\n"
 	"[ -f \"$d/sleep\" ] && sleep \"$(cat \"$d/sleep\")\"\n"
-	"[ -f \"$d/out\" ] && cat \"$d/out\"\n"
+	"if [ -f \"$d/out-once\" ]; then cat \"$d/out-once\"; rm \"$d/out-once\"\n"
+	"elif [ -f \"$d/out\" ]; then cat \"$d/out\"; fi\n"
 	"rmdir \"$d/running\" 2>/dev/null\n"
 	"exit 0\n";
 
@@ -355,6 +357,7 @@ static void test_setup(TestFixture *f, gconstpointer data)
 	shim_reset();
 	fake_ofono_reset(env.ofono);
 	test_remove("out");
+	test_remove("out-once");
 	test_remove("calls");
 	test_remove("overlap");
 	test_remove("sleep");
@@ -586,6 +589,138 @@ static void test_lpac_queue(TestFixture *f, gconstpointer data)
 	g_assert(!test_lpac_overlapped());
 	g_assert_cmpuint(fake_ofono_reset_calls(env.ofono), ==, 1);
 	g_assert_cmpuint(fake_ofono_reset_calls_while_busy(env.ofono), ==, 0);
+}
+
+/* --- a stale channel to the ISD-R ---------------------------------------- */
+
+static void test_lpac_euicc_init_once(void)
+{
+	char *out = test_file("out");
+	char *once = test_file("out-once");
+	char *running = test_file("running");
+
+	/* euicc_init for the first run only */
+	test_lpac_output(NULL, -1, "euicc_init", "\"SCardTransmit\"");
+	g_assert_cmpint(g_rename(out, once), ==, 0);
+	g_free(out);
+	g_free(once);
+	/* a close while lpac runs would pull its channel from under it */
+	fake_ofono_set_busy_file(env.ofono, running);
+	g_free(running);
+}
+
+/*
+ * lpac can't open the ISD-R: a channel left open to it is found by its
+ * answer and closed, an ISIM's is left alone, and lpac runs again.
+ */
+static void test_stale_closed(TestFixture *f, gconstpointer data)
+{
+	char *reply;
+	jvalue_ref obj;
+
+	fake_ofono_set_channel(env.ofono, 1, FAKE_CHANNEL_OTHER);
+	fake_ofono_set_channel(env.ofono, 2, FAKE_CHANNEL_ISDR);
+	test_lpac_euicc_init_once();
+	test_lpac_ok("[]");
+
+	reply = test_call("getProfiles", "{}");
+	obj = test_parse(reply);
+	g_assert(test_bool(obj, "returnValue"));
+	j_release(&obj);
+	g_free(reply);
+
+	g_assert_cmpuint(test_lpac_runs(), ==, 2);
+	g_assert_cmpint(fake_ofono_channel(env.ofono, 2), ==,
+			FAKE_CHANNEL_CLOSED);
+	g_assert_cmpint(fake_ofono_channel(env.ofono, 1), ==,
+			FAKE_CHANNEL_OTHER);
+	g_assert_cmpuint(fake_ofono_close_calls(env.ofono), ==, 1);
+	g_assert_cmpuint(fake_ofono_close_calls_while_busy(env.ofono), ==, 0);
+	g_assert_cmpuint(fake_ofono_apdu_calls(env.ofono), ==, 3);
+}
+
+/* Nothing stale: lpac's failure is the answer, after one run */
+static void test_stale_none(TestFixture *f, gconstpointer data)
+{
+	char *reply;
+
+	test_lpac_output(NULL, -1, "euicc_init", NULL);
+	reply = test_call("getChipInfo", "{}");
+	test_assert_error(reply, "euicc_init");
+	g_free(reply);
+
+	g_assert_cmpuint(test_lpac_runs(), ==, 1);
+	g_assert_cmpuint(fake_ofono_apdu_calls(env.ofono), ==, 3);
+	g_assert_cmpuint(fake_ofono_close_calls(env.ofono), ==, 0);
+}
+
+/* A card still refusing after the close: one second run, not a loop */
+static void test_stale_twice(TestFixture *f, gconstpointer data)
+{
+	char *reply;
+
+	fake_ofono_set_channel(env.ofono, 1, FAKE_CHANNEL_ISDR);
+	test_lpac_output(NULL, -1, "euicc_init", NULL);
+	reply = test_call("getProfiles", "{}");
+	test_assert_error(reply, "euicc_init");
+	g_free(reply);
+
+	g_assert_cmpuint(test_lpac_runs(), ==, 2);
+	g_assert_cmpuint(fake_ofono_close_calls(env.ofono), ==, 1);
+}
+
+/*
+ * A download is not run again: the user starts it, with a code that can
+ * be single-use. The stale channel is closed for their next try.
+ */
+static void test_stale_download(TestFixture *f, gconstpointer data)
+{
+	char *reply;
+
+	fake_ofono_set_channel(env.ofono, 1, FAKE_CHANNEL_ISDR);
+	test_lpac_euicc_init_once();
+	test_lpac_ok(NULL);
+	reply = test_call("downloadProfile", "{\"smdp\":\"smdp.example.com\","
+			"\"activationCode\":\"ABC-123\"}");
+	test_assert_error(reply, "euicc_init");
+	g_free(reply);
+
+	g_assert_cmpuint(test_lpac_runs(), ==, 1);
+	g_assert_cmpint(fake_ofono_channel(env.ofono, 1), ==,
+			FAKE_CHANNEL_CLOSED);
+}
+
+/* Calls queued behind the failed one wait for the hunt, then all work */
+static void test_stale_queue(TestFixture *f, gconstpointer data)
+{
+	LSMessage *m[3];
+	guint i;
+
+	fake_ofono_set_channel(env.ofono, 3, FAKE_CHANNEL_ISDR);
+	/* a hunt long enough for a queued lpac to start, were it allowed */
+	fake_ofono_set_apdu_delay(env.ofono, 60);
+	test_lpac_euicc_init_once();
+	test_lpac_ok("[]");
+	test_write("sleep", "0.1");
+	m[0] = shim_call("getProfiles", "{}");
+	m[1] = shim_call("getChipInfo", "{}");
+	m[2] = shim_call("setProfileNickname", "{\"iccid\":\"" TEST_ICCID
+				"\",\"nickname\":\"work\"}");
+
+	for (i = 0; i < G_N_ELEMENTS(m); i++) {
+		jvalue_ref obj;
+
+		test_wait(test_has_reply, m[i]);
+		obj = test_parse(g_ptr_array_index(shim_replies(m[i]), 0));
+		g_assert(test_bool(obj, "returnValue"));
+		j_release(&obj);
+		LSMessageUnref(m[i]);
+	}
+	g_assert_cmpuint(test_lpac_runs(), ==, 4);
+	g_assert(!test_lpac_overlapped());
+	g_assert_cmpuint(fake_ofono_close_calls(env.ofono), ==, 1);
+	g_assert_cmpuint(fake_ofono_close_calls_while_busy(env.ofono), ==, 0);
+	g_assert_cmpuint(fake_ofono_apdu_calls_while_busy(env.ofono), ==, 0);
 }
 
 /* A download reports its steps to subscribers, and passes every code */
@@ -1022,6 +1157,11 @@ int main(int argc, char *argv[])
 	TEST_ADD("lpac/missing/deleteProfile", test_lpac_missing,
 			"deleteProfile");
 	TEST_ADD("lpac/queue", test_lpac_queue, NULL);
+	TEST_ADD("stale/closed", test_stale_closed, NULL);
+	TEST_ADD("stale/none", test_stale_none, NULL);
+	TEST_ADD("stale/twice", test_stale_twice, NULL);
+	TEST_ADD("stale/download", test_stale_download, NULL);
+	TEST_ADD("stale/queue", test_stale_queue, NULL);
 	TEST_ADD("download", test_download, NULL);
 	TEST_ADD("download/no_confirmation", test_download_no_confirmation,
 			NULL);
@@ -1061,6 +1201,7 @@ int main(int argc, char *argv[])
 	}
 	g_rmdir(env.bin);
 	test_remove("out");
+	test_remove("out-once");
 	test_remove("calls");
 	test_remove("overlap");
 	test_remove("sleep");

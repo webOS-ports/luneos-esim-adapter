@@ -63,6 +63,15 @@ up in a log.
 service itself carry only `errorText`. Two generic errors can come back from any
 method taking parameters: `"Malformed json."` and `"Invalid parameters."`.
 
+**A stale channel.** `errorText: "euicc_init"` means lpac could not open a
+logical channel to the eUICC's ISD-R. The usual cause is a channel some earlier
+open left behind: ofono gave up on it, the modem opened it anyway, and the
+eUICC allows one. The service then looks for it on channels 1 to 3 — a channel
+that answers GetEuiccData is the ISD-R's — closes it, and runs lpac once more,
+holding back other lpac runs meanwhile. A channel held for another applet (an
+ISIM) is left alone. A download is not run again: the error comes back, and the
+user's next try finds the channel closed.
+
 **Asynchronous methods.** Everything that touches the card runs lpac as a child
 process and replies when it exits, not immediately. `getChipInfo` and
 `getProfiles` take about a second. `downloadProfile` talks to a remote server

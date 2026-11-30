@@ -84,6 +84,8 @@ struct esim_request {
 	/* For requests answered by lpac */
 	char **argv;			/* lpac's arguments */
 	lpac_result_cb done;		/* answers once lpac has finished */
+	bool progress;			/* passes lpac's steps on */
+	bool retried;			/* lpac has had its second run */
 };
 
 static struct esim_request *esim_request_new(struct esim_service *service,
@@ -430,6 +432,183 @@ static void esim_lpac_log_failure(char **argv, int code, const char *message,
 			buf.m_str ? buf.m_str : "", buf.m_len ? ")" : "");
 }
 
+/*
+ * A stale channel to the ISD-R.
+ *
+ * The eUICC lets one logical channel at a time select its ISD-R, and lpac
+ * opens one per run. When a modem is slow on SIM requests, ofono can give
+ * up on the open while the modem goes on and opens the channel anyway
+ * (seen on the sargo, ofono-binder-plugin's 20 s timeout against about
+ * 30 s per request). Nobody holds that channel, nobody closes it, and
+ * every lpac after it fails to open its own: lpac says "euicc_init", for
+ * good, until the card or ofono is reset.
+ *
+ * ofono doesn't know the channel and nor does lpac, so after an
+ * euicc_init the adapter looks for it: it asks each of the first few
+ * channels for the eUICC's data, which only the ISD-R answers, and closes
+ * the channels that do. That leaves alone a channel some other applet is
+ * held on - an ISIM, for IMS authentication - and a closed one. No lpac
+ * runs meanwhile: the queue is held, as a queued lpac would open the same
+ * kind of channel. Then lpac is run once more, except for a download,
+ * which is the user's to start again.
+ */
+#define ESIM_STALE_CHANNELS		3	/* the basic channels, 1 to 3 */
+#define ESIM_STALE_TIMEOUT_MS		30000	/* a slow modem's request */
+
+struct esim_recovery {
+	struct esim_request *req;
+	int channel;
+	guint closed;
+
+	/* lpac's failure, the answer if no channel was closed */
+	int code;
+	char *message;
+	jvalue_ref result;
+};
+
+static void esim_recovery_probe(struct esim_recovery *rec);
+static void esim_lpac_finished(int code, const char *message,
+				jvalue_ref result, void *user_data);
+
+static void esim_recovery_done(struct esim_recovery *rec)
+{
+	struct esim_request *req = rec->req;
+	bool download = req->argv[1] && !strcmp(req->argv[0], "profile") &&
+			!strcmp(req->argv[1], "download");
+	bool again = rec->closed && !download;
+
+	if (again) {
+		/* Queued while held, started on the lpac_resume() below */
+		if (!lpac_run((const char * const *) req->argv,
+				esim_lpac_finished,
+				req->progress ? esim_lpac_progress : NULL, req))
+			req->done(-1, "could not run lpac", jinvalid(), req);
+	} else {
+		req->done(rec->code, rec->message, rec->result, req);
+	}
+
+	lpac_resume();
+
+	g_free(rec->message);
+	j_release(&rec->result);
+	g_free(rec);
+}
+
+static void esim_recovery_next(struct esim_recovery *rec)
+{
+	if (++rec->channel > ESIM_STALE_CHANNELS)
+		esim_recovery_done(rec);
+	else
+		esim_recovery_probe(rec);
+}
+
+static void esim_recovery_closed(GObject *source, GAsyncResult *res,
+						gpointer user_data)
+{
+	struct esim_recovery *rec = user_data;
+	GError *error = NULL;
+	GVariant *reply = g_dbus_connection_call_finish(G_DBUS_CONNECTION(source),
+							res, &error);
+
+	if (reply) {
+		g_message("Closed stale channel %d to the eUICC's ISD-R",
+				rec->channel);
+		rec->closed++;
+		g_variant_unref(reply);
+	} else {
+		g_warning("Could not close stale channel %d to the ISD-R: %s",
+				rec->channel, error->message);
+		g_error_free(error);
+	}
+
+	esim_recovery_next(rec);
+}
+
+/* The ISD-R's answer to GetEuiccData: the EID in BF3E, or more to come */
+static bool esim_is_isdr_answer(GVariant *reply)
+{
+	GVariant *bytes = g_variant_get_child_value(reply, 0);
+	gsize n = 0;
+	const guint8 *b = g_variant_get_fixed_array(bytes, &n, 1);
+	bool isdr = (n >= 4 && b[0] == 0xBF && b[1] == 0x3E &&
+				b[n - 2] == 0x90 && b[n - 1] == 0x00) ||
+			(n >= 2 && b[n - 2] == 0x61);
+
+	g_variant_unref(bytes);
+
+	return isdr;
+}
+
+static void esim_recovery_probed(GObject *source, GAsyncResult *res,
+						gpointer user_data)
+{
+	struct esim_recovery *rec = user_data;
+	struct esim_service *service = rec->req->service;
+	GVariant *reply = g_dbus_connection_call_finish(G_DBUS_CONNECTION(source),
+							res, NULL);
+	bool isdr = reply && esim_is_isdr_answer(reply);
+
+	if (reply)
+		g_variant_unref(reply);
+
+	if (!isdr || !service->modem) {
+		/* Not open, or not the ISD-R's */
+		esim_recovery_next(rec);
+		return;
+	}
+
+	g_dbus_connection_call(service->bus, OFONO_SERVICE, service->modem,
+			OFONO_EUICC_MANAGER_INTERFACE, "CloseChannel",
+			g_variant_new("(i)", (gint32) rec->channel), NULL,
+			G_DBUS_CALL_FLAGS_NONE, ESIM_STALE_TIMEOUT_MS, NULL,
+			esim_recovery_closed, rec);
+}
+
+static void esim_recovery_probe(struct esim_recovery *rec)
+{
+	struct esim_service *service = rec->req->service;
+	/* STORE DATA GetEuiccData(EID), case 4, on this channel */
+	guint8 apdu[] = { 0x80, 0xE2, 0x91, 0x00, 0x06,
+			0xBF, 0x3E, 0x03, 0x5C, 0x01, 0x5A, 0x00 };
+
+	apdu[0] |= (guint8) rec->channel;
+
+	g_dbus_connection_call(service->bus, OFONO_SERVICE, service->modem,
+			OFONO_EUICC_MANAGER_INTERFACE, "TransmitApdu",
+			g_variant_new("(i@ay)", (gint32) rec->channel,
+				g_variant_new_fixed_array(G_VARIANT_TYPE_BYTE,
+					apdu, sizeof(apdu), 1)),
+			G_VARIANT_TYPE("(ay)"), G_DBUS_CALL_FLAGS_NONE,
+			ESIM_STALE_TIMEOUT_MS, NULL, esim_recovery_probed, rec);
+}
+
+/* True when this failure is a stale channel's and the hunt is on */
+static bool esim_recover(struct esim_request *req, int code,
+				const char *message, jvalue_ref result)
+{
+	struct esim_recovery *rec;
+
+	if (code == 0 || g_strcmp0(message, "euicc_init") != 0 ||
+			req->retried || !req->service->bus ||
+			!req->service->modem)
+		return false;
+
+	req->retried = true;
+
+	rec = g_new0(struct esim_recovery, 1);
+	rec->req = req;
+	rec->channel = 1;
+	rec->code = code;
+	rec->message = g_strdup(message);
+	rec->result = jis_valid(result) ? jvalue_duplicate(result) : jinvalid();
+
+	/* Taken here, in lpac's callback, before the next lpac can start */
+	lpac_pause();
+	esim_recovery_probe(rec);
+
+	return true;
+}
+
 static void esim_lpac_finished(int code, const char *message,
 				jvalue_ref result, void *user_data)
 {
@@ -437,6 +616,9 @@ static void esim_lpac_finished(int code, const char *message,
 
 	if (code != 0)
 		esim_lpac_log_failure(req->argv, code, message, result);
+
+	if (esim_recover(req, code, message, result))
+		return;
 
 	req->done(code, message, result, req);
 }
@@ -451,6 +633,7 @@ static bool esim_lpac_start(struct esim_request *req,
 {
 	req->argv = g_strdupv((char **) argv);
 	req->done = done;
+	req->progress = with_progress;
 
 	return lpac_run(argv, esim_lpac_finished,
 			with_progress ? esim_lpac_progress : NULL, req);
