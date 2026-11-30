@@ -65,6 +65,31 @@
  */
 #define ESIM_STATUS_SETTLE_MS		300
 
+/*
+ * A read that lpac failed is not run again for a while; callers get the
+ * failure meanwhile. First 10 s, doubling up to 5 min while it keeps
+ * failing; a status change or a profile action that worked starts over.
+ */
+#ifndef ESIM_READ_BACKOFF_FIRST_S	/* the tests' is 1 */
+#define ESIM_READ_BACKOFF_FIRST_S	10
+#endif
+#define ESIM_READ_BACKOFF_MAX_S		300
+
+/* The reads callers make whenever they look at the card */
+enum esim_read {
+	ESIM_READ_CHIP_INFO,
+	ESIM_READ_PROFILES,
+	ESIM_READ_N
+};
+
+struct esim_read_state {
+	struct esim_request *running;	/* its lpac run, if one is on */
+	GPtrArray *waiters;		/* LSMessage *s answered with it */
+	gint64 retry_at;		/* monotonic; lpac again from then */
+	guint backoff_s;
+	char *failure;			/* the reply until then */
+};
+
 extern GMainLoop *event_loop;
 
 struct esim_service {
@@ -74,6 +99,7 @@ struct esim_service {
 	guint prop_watch;
 	guint status_settle;		/* timeout gathering property changes */
 	char *last_status;		/* what getStatus subscribers last got */
+	struct esim_read_state reads[ESIM_READ_N];
 };
 
 struct esim_request {
@@ -86,6 +112,7 @@ struct esim_request {
 	lpac_result_cb done;		/* answers once lpac has finished */
 	bool progress;			/* passes lpac's steps on */
 	bool retried;			/* lpac has had its second run */
+	int read;			/* enum esim_read, or -1 */
 };
 
 static struct esim_request *esim_request_new(struct esim_service *service,
@@ -96,6 +123,7 @@ static struct esim_request *esim_request_new(struct esim_service *service,
 	req->service = service;
 	req->handle = handle;
 	req->message = message;
+	req->read = -1;
 	LSMessageRef(message);
 
 	return req;
@@ -299,6 +327,18 @@ static bool esim_get_status(LSHandle *handle, LSMessage *message, void *user_dat
 	return true;
 }
 
+/* Something changed on the card: failed reads are worth trying again */
+static void esim_reads_reset(struct esim_service *service)
+{
+	guint i;
+
+	for (i = 0; i < ESIM_READ_N; i++) {
+		service->reads[i].retry_at = 0;
+		service->reads[i].backoff_s = 0;
+		g_clear_pointer(&service->reads[i].failure, g_free);
+	}
+}
+
 /*
  * Tells getStatus subscribers, when there is something new to tell.
  *
@@ -320,6 +360,7 @@ static void esim_post_status(struct esim_service *service)
 
 	g_free(service->last_status);
 	service->last_status = g_strdup(json);
+	esim_reads_reset(service);
 	luna_service_post_subscription(service->handle, "/", "getStatus", reply);
 	j_release(&reply);
 }
@@ -352,10 +393,9 @@ static void esim_sim_props_changed(GDBusConnection *bus, const char *sender,
 
 /* --- lpac-backed methods ------------------------------------------------- */
 
-static void esim_lpac_reply(int code, const char *message, jvalue_ref result,
-							void *user_data)
+static jvalue_ref esim_lpac_build_reply(int code, const char *message,
+							jvalue_ref result)
 {
-	struct esim_request *req = user_data;
 	jvalue_ref reply = jobject_create();
 
 	if (code == 0) {
@@ -381,6 +421,19 @@ static void esim_lpac_reply(int code, const char *message, jvalue_ref result,
 			jobject_put(reply, J_CSTR_TO_JVAL("errorDetail"),
 					jvalue_duplicate(result));
 	}
+
+	return reply;
+}
+
+static void esim_lpac_reply(int code, const char *message, jvalue_ref result,
+							void *user_data)
+{
+	struct esim_request *req = user_data;
+	jvalue_ref reply = esim_lpac_build_reply(code, message, result);
+
+	/* A profile action went through: the card is not what it was */
+	if (code == 0)
+		esim_reads_reset(req->service);
 
 	luna_service_message_validate_and_send(req->handle, req->message, reply);
 	j_release(&reply);
@@ -654,12 +707,100 @@ static bool esim_run_lpac(struct esim_service *service, LSHandle *handle,
 	return true;
 }
 
+/*
+ * getChipInfo and getProfiles.
+ *
+ * Callers read these whenever they look at the card - the Settings page
+ * reads both on every status it gets - and each is an lpac run with a
+ * logical channel of its own. So a read that comes while the same read is
+ * on joins it and gets its answer. And a read that failed is answered with
+ * that failure for a while instead of being run again: a card that can't
+ * be read now isn't readable a second later, and on a modem slow on SIM
+ * requests every run that fails takes the card away from the next caller.
+ */
+static void esim_read_done(int code, const char *message, jvalue_ref result,
+							void *user_data)
+{
+	struct esim_request *req = user_data;
+	struct esim_read_state *st = &req->service->reads[req->read];
+	jvalue_ref reply = esim_lpac_build_reply(code, message, result);
+	guint i;
+
+	if (code != 0) {
+		st->backoff_s = st->backoff_s ?
+				MIN(st->backoff_s * 2, ESIM_READ_BACKOFF_MAX_S) :
+				ESIM_READ_BACKOFF_FIRST_S;
+		st->retry_at = g_get_monotonic_time() +
+				st->backoff_s * G_TIME_SPAN_SECOND;
+		g_free(st->failure);
+		st->failure = g_strdup(jvalue_stringify(reply));
+	} else {
+		st->retry_at = 0;
+		st->backoff_s = 0;
+		g_clear_pointer(&st->failure, g_free);
+	}
+
+	luna_service_message_validate_and_send(req->handle, req->message, reply);
+	for (i = 0; i < st->waiters->len; i++)
+		luna_service_message_validate_and_send(req->handle,
+				g_ptr_array_index(st->waiters, i), reply);
+	g_ptr_array_set_size(st->waiters, 0);
+	st->running = NULL;
+
+	j_release(&reply);
+	esim_request_free(req);
+}
+
+static bool esim_read(struct esim_service *service, LSHandle *handle,
+			LSMessage *message, enum esim_read read,
+			const char * const *argv)
+{
+	struct esim_read_state *st = &service->reads[read];
+	gint64 now = g_get_monotonic_time();
+	struct esim_request *req;
+
+	if (st->failure && now < st->retry_at) {
+		jvalue_ref reply = jdom_create(j_cstr_to_buffer(st->failure),
+						jschema_all(), NULL);
+
+		if (jis_object(reply)) {
+			jobject_put(reply, J_CSTR_TO_JVAL("retryAfter"),
+				jnumber_create_i32((int32_t) ((st->retry_at - now +
+					G_TIME_SPAN_SECOND - 1) /
+					G_TIME_SPAN_SECOND)));
+			luna_service_message_validate_and_send(handle, message,
+								reply);
+			j_release(&reply);
+			return true;
+		}
+		j_release(&reply);
+	}
+
+	if (st->running) {
+		LSMessageRef(message);
+		g_ptr_array_add(st->waiters, message);
+		return true;
+	}
+
+	req = esim_request_new(service, handle, message);
+	req->read = read;
+	if (!esim_lpac_start(req, argv, esim_read_done, false)) {
+		luna_service_message_reply_custom_error(handle, message,
+				"Could not run lpac");
+		esim_request_free(req);
+		return true;
+	}
+	st->running = req;
+
+	return true;
+}
+
 static bool esim_get_chip_info(LSHandle *handle, LSMessage *message,
 							void *user_data)
 {
 	const char * const argv[] = { "chip", "info", NULL };
 
-	return esim_run_lpac(user_data, handle, message, argv, false);
+	return esim_read(user_data, handle, message, ESIM_READ_CHIP_INFO, argv);
 }
 
 static bool esim_get_profiles(LSHandle *handle, LSMessage *message,
@@ -667,7 +808,7 @@ static bool esim_get_profiles(LSHandle *handle, LSMessage *message,
 {
 	const char * const argv[] = { "profile", "list", NULL };
 
-	return esim_run_lpac(user_data, handle, message, argv, false);
+	return esim_read(user_data, handle, message, ESIM_READ_PROFILES, argv);
 }
 
 /* Pulls a required string out of the request, or replies with an error. */
@@ -796,6 +937,7 @@ static void esim_reset_card_cb(GObject *source, GAsyncResult *res,
 
 	if (reply) {
 		g_variant_unref(reply);
+		esim_reads_reset(sw->req->service);
 		esim_switch_reply(sw, TRUE, NULL);
 	} else {
 		g_warning("Could not reset the card after the profile switch: %s",
@@ -996,6 +1138,7 @@ static bool esim_set_active_slot(LSHandle *handle, LSMessage *message,
 
 	g_variant_unref(reply);
 	luna_service_message_reply_success(handle, message);
+	esim_reads_reset(service);
 	esim_post_status(service);
 
 	return true;
@@ -1105,6 +1248,13 @@ struct esim_service *esim_service_create(void)
 	LSError error;
 
 	service = g_new0(struct esim_service, 1);
+	{
+		guint i;
+
+		for (i = 0; i < ESIM_READ_N; i++)
+			service->reads[i].waiters = g_ptr_array_new_with_free_func(
+					(GDestroyNotify) LSMessageUnref);
+	}
 
 	LSErrorInit(&error);
 
@@ -1149,6 +1299,12 @@ struct esim_service *esim_service_create(void)
 
 error:
 	LSErrorFree(&error);
+	{
+		guint i;
+
+		for (i = 0; i < ESIM_READ_N; i++)
+			g_ptr_array_unref(service->reads[i].waiters);
+	}
 	g_free(service);
 
 	return NULL;
@@ -1176,6 +1332,15 @@ void esim_service_free(struct esim_service *service)
 	if (service->handle && !LSUnregister(service->handle, &error)) {
 		g_warning("Could not unregister service: %s", error.message);
 		LSErrorFree(&error);
+	}
+
+	{
+		guint i;
+
+		for (i = 0; i < ESIM_READ_N; i++) {
+			g_ptr_array_unref(service->reads[i].waiters);
+			g_free(service->reads[i].failure);
+		}
 	}
 
 	g_free(service->modem);

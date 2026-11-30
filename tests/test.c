@@ -591,6 +591,129 @@ static void test_lpac_queue(TestFixture *f, gconstpointer data)
 	g_assert_cmpuint(fake_ofono_reset_calls_while_busy(env.ofono), ==, 0);
 }
 
+/* --- getChipInfo and getProfiles: shared, and not hammered ---------------- */
+
+/* Reads that come while the same read is on get its answer: one lpac each */
+static void test_reads_shared(TestFixture *f, gconstpointer data)
+{
+	const char * const methods[] = { "getProfiles", "getProfiles",
+				"getChipInfo", "getProfiles", "getChipInfo" };
+	LSMessage *m[G_N_ELEMENTS(methods)];
+	guint i;
+
+	test_lpac_ok("[]");
+	test_write("sleep", "0.2");
+	for (i = 0; i < G_N_ELEMENTS(m); i++)
+		m[i] = shim_call(methods[i], "{}");
+	for (i = 0; i < G_N_ELEMENTS(m); i++) {
+		jvalue_ref obj;
+
+		test_wait(test_has_reply, m[i]);
+		g_assert_cmpuint(shim_replies(m[i])->len, ==, 1);
+		obj = test_parse(g_ptr_array_index(shim_replies(m[i]), 0));
+		g_assert(test_bool(obj, "returnValue"));
+		j_release(&obj);
+		LSMessageUnref(m[i]);
+	}
+	g_assert_cmpuint(test_lpac_runs(), ==, 2);
+	g_assert(!test_lpac_overlapped());
+}
+
+/* A failed read: its failure, with when to come back, not lpac again */
+static void test_reads_backoff(TestFixture *f, gconstpointer data)
+{
+	char *reply;
+	jvalue_ref obj;
+
+	test_lpac_output(NULL, -1, "es10c_get_profiles_info", NULL);
+	reply = test_call("getProfiles", "{}");
+	test_assert_error(reply, "es10c_get_profiles_info");
+	obj = test_parse(reply);
+	g_assert(!test_has(obj, "retryAfter"));
+	j_release(&obj);
+	g_free(reply);
+
+	reply = test_call("getProfiles", "{}");
+	obj = test_parse(reply);
+	g_assert(!test_bool(obj, "returnValue"));
+	test_assert_string(obj, "errorText", "es10c_get_profiles_info");
+	g_assert_cmpint(test_int(obj, "retryAfter"), ==, 1);
+	j_release(&obj);
+	g_free(reply);
+	g_assert_cmpuint(test_lpac_runs(), ==, 1);
+
+	/* The other read is its own */
+	test_lpac_ok("{}");
+	reply = test_call("getChipInfo", "{}");
+	obj = test_parse(reply);
+	g_assert(test_bool(obj, "returnValue"));
+	j_release(&obj);
+	g_free(reply);
+	g_assert_cmpuint(test_lpac_runs(), ==, 2);
+}
+
+static int test_read_retry_after(const char *method)
+{
+	char *reply = test_call(method, "{}");
+	jvalue_ref obj = test_parse(reply);
+	int after = test_has(obj, "retryAfter") ? test_int(obj, "retryAfter") : 0;
+
+	j_release(&obj);
+	g_free(reply);
+	return after;
+}
+
+/*
+ * Still failing once the wait is over: twice the wait. A read that worked
+ * in between starts it over. (run.sh builds with a first wait of 1 s.)
+ */
+static void test_reads_backoff_grows(TestFixture *f, gconstpointer data)
+{
+	test_lpac_output(NULL, -1, "es10c_get_profiles_info", NULL);
+	g_assert_cmpint(test_read_retry_after("getProfiles"), ==, 0);
+	g_assert_cmpint(test_read_retry_after("getProfiles"), ==, 1);
+	test_settle_ms(1100);
+	g_assert_cmpint(test_read_retry_after("getProfiles"), ==, 0);
+	g_assert_cmpint(test_read_retry_after("getProfiles"), ==, 2);
+	g_assert_cmpuint(test_lpac_runs(), ==, 2);
+
+	test_settle_ms(2100);
+	test_lpac_ok("[]");
+	g_assert_cmpint(test_read_retry_after("getProfiles"), ==, 0);
+	test_lpac_output(NULL, -1, "es10c_get_profiles_info", NULL);
+	g_assert_cmpint(test_read_retry_after("getProfiles"), ==, 0);
+	g_assert_cmpint(test_read_retry_after("getProfiles"), ==, 1);
+	g_assert_cmpuint(test_lpac_runs(), ==, 4);
+}
+
+/* A profile action that worked, or a new status, ends the wait */
+static void test_reads_backoff_reset(TestFixture *f, gconstpointer how)
+{
+	char *reply;
+	jvalue_ref obj;
+
+	test_lpac_output(NULL, -1, "es10c_get_profiles_info", NULL);
+	g_free(test_call("getProfiles", "{}"));
+	g_assert_cmpuint(test_lpac_runs(), ==, 1);
+
+	test_lpac_ok("[]");
+	if (!strcmp(how, "action")) {
+		g_free(test_call("setProfileNickname", "{\"iccid\":\""
+				TEST_ICCID "\",\"nickname\":\"work\"}"));
+	} else {
+		/* subscribers learn of the slot switch: the card is another */
+		g_free(test_call("getStatus", "{\"subscribe\":true}"));
+		fake_ofono_set_slots(env.ofono, 2, 1);
+		test_status_changed(f, NULL);
+	}
+	reply = test_call("getProfiles", "{}");
+	obj = test_parse(reply);
+	g_assert(test_bool(obj, "returnValue"));
+	j_release(&obj);
+	g_free(reply);
+	g_assert_cmpuint(test_lpac_runs(), ==, !strcmp(how, "action") ? 3 : 2);
+}
+
 /* --- a stale channel to the ISD-R ---------------------------------------- */
 
 static void test_lpac_euicc_init_once(void)
@@ -1157,6 +1280,13 @@ int main(int argc, char *argv[])
 	TEST_ADD("lpac/missing/deleteProfile", test_lpac_missing,
 			"deleteProfile");
 	TEST_ADD("lpac/queue", test_lpac_queue, NULL);
+	TEST_ADD("reads/shared", test_reads_shared, NULL);
+	TEST_ADD("reads/backoff", test_reads_backoff, NULL);
+	TEST_ADD("reads/backoff_grows", test_reads_backoff_grows, NULL);
+	TEST_ADD("reads/backoff_reset/action", test_reads_backoff_reset,
+			"action");
+	TEST_ADD("reads/backoff_reset/status", test_reads_backoff_reset,
+			"status");
 	TEST_ADD("stale/closed", test_stale_closed, NULL);
 	TEST_ADD("stale/none", test_stale_none, NULL);
 	TEST_ADD("stale/twice", test_stale_twice, NULL);

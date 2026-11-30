@@ -52,7 +52,8 @@ RUN=${RUN:-}
 PKGS=$($PKG_CONFIG --cflags --libs glib-2.0 gio-2.0 gobject-2.0 pbnjson_c) || exit 1
 LS2=$($PKG_CONFIG --cflags luna-service2) || exit 1
 COMMON="-g -O1 -fno-omit-frame-pointer -Wall -Wextra -Wno-unused-parameter \
-	-Wno-missing-field-initializers -Werror -I$SRC -I$HERE"
+	-Wno-missing-field-initializers -Werror -I$SRC -I$HERE \
+	-DESIM_READ_BACKOFF_FIRST_S=1"
 SOURCES="$HERE/test.c $HERE/shim.c $HERE/fake_ofono.c $SRC/esim_service.c \
 	$SRC/lpac_client.c $SRC/luna_service_utils.c"
 # TSan maps its shadow at fixed addresses, which a kernel randomising more

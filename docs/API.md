@@ -134,6 +134,24 @@ cannot report slots.
 Note `simPresent` can be false while an eUICC is perfectly healthy: an eUICC
 with no *enabled* profile presents no UICC application.
 
+## Reading the card: getChipInfo and getProfiles
+
+Both are read whenever a caller looks at the card, and each is an lpac run with
+a logical channel of its own, so the service spares the card:
+
+* A read that arrives while the same read is running joins it and gets its
+  reply; there is one lpac run for all of them.
+* A read that failed is not run again for a while. Until then callers get the
+  same failure at once, with `"retryAfter"`: the seconds until lpac will be
+  tried again. The wait is 10 s, doubling up to 5 minutes while the read keeps
+  failing. A change in `getStatus`, a profile action or slot switch that
+  worked, or a read that worked, starts it over.
+
+```json
+{ "returnValue": false, "errorCode": -1,
+  "errorText": "es10c_get_profiles_info", "retryAfter": 8 }
+```
+
 ## getChipInfo
 
 Identity and capabilities of the eUICC itself, from `lpac chip info`. The EID
