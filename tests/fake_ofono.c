@@ -82,6 +82,7 @@ struct fake_ofono {
 	guint reset_calls_while_busy;
 	guint slot_calls;
 	guint last_slot;
+	guint props_calls;	/* SimManager.GetProperties */
 };
 
 static void fake_ofono_root_call(GDBusConnection *bus, const char *sender,
@@ -138,6 +139,7 @@ static void fake_ofono_modem_call(GDBusConnection *bus, const char *sender,
 	if (!strcmp(method, "GetProperties")) {
 		GVariantBuilder props;
 
+		ofono->props_calls++;
 		g_variant_builder_init(&props, G_VARIANT_TYPE_VARDICT);
 		g_variant_builder_add(&props, "{sv}", "Present",
 					g_variant_new_boolean(TRUE));
@@ -267,6 +269,7 @@ static void fake_ofono_defaults(FakeOfono *ofono)
 	ofono->reset_calls_while_busy = 0;
 	ofono->slot_calls = 0;
 	ofono->last_slot = 0;
+	ofono->props_calls = 0;
 }
 
 void fake_ofono_reset(FakeOfono *ofono)
@@ -387,6 +390,11 @@ guint fake_ofono_slot_calls(FakeOfono *ofono)
 guint fake_ofono_last_slot(FakeOfono *ofono)
 {
 	return fake_ofono_get(ofono, &ofono->last_slot);
+}
+
+guint fake_ofono_props_calls(FakeOfono *ofono)
+{
+	return fake_ofono_get(ofono, &ofono->props_calls);
 }
 
 static gboolean fake_ofono_emit(gpointer data)

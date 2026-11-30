@@ -235,15 +235,20 @@ static void test_wait(test_cond cond, gconstpointer data)
 	g_source_remove(tick);
 }
 
-/* Runs the main loop for a while, for things that must not happen */
-static void test_settle(void)
+/* Runs the main loop for ms, for things that must not happen */
+static void test_settle_ms(guint ms)
 {
-	gint64 until = g_get_monotonic_time() + 200 * G_TIME_SPAN_MILLISECOND;
+	gint64 until = g_get_monotonic_time() + ms * G_TIME_SPAN_MILLISECOND;
 	guint tick = g_timeout_add(10, test_tick, NULL);
 
 	while (g_get_monotonic_time() < until)
 		g_main_context_iteration(NULL, TRUE);
 	g_source_remove(tick);
+}
+
+static void test_settle(void)
+{
+	test_settle_ms(200);
 }
 
 static gboolean test_has_reply(gconstpointer message)
@@ -438,6 +443,44 @@ static void test_status_changed(TestFixture *f, gconstpointer data)
 		fake_ofono_emit_property_changed(env.ofono);
 		test_settle();
 	}
+}
+
+static gboolean test_posts_reach(gconstpointer n)
+{
+	return shim_posts_for("getStatus") >= GPOINTER_TO_UINT(n);
+}
+
+/*
+ * ofono changes SIM properties the status doesn't carry, several at a
+ * time. Subscribers hear only of a status they don't have yet, as each
+ * one sends them back to lpac twice.
+ */
+static void test_status_unchanged(TestFixture *f, gconstpointer data)
+{
+	guint before;
+	guint i;
+
+	test_status_changed(f, data);
+	g_assert_cmpuint(shim_posts_for("getStatus"), ==, 1);
+
+	before = fake_ofono_props_calls(env.ofono);
+	for (i = 0; i < 10; i++)
+		fake_ofono_emit_property_changed(env.ofono);
+	test_settle_ms(1000);
+	g_assert_cmpuint(shim_posts_for("getStatus"), ==, 1);
+	/* and the burst is read once, not ten times */
+	g_assert_cmpuint(fake_ofono_props_calls(env.ofono) - before, <=, 2);
+
+	/* The eUICC's slot goes live: that is news */
+	fake_ofono_set_slots(env.ofono, 2, 1);
+	for (i = 0; i < 10; i++)
+		fake_ofono_emit_property_changed(env.ofono);
+	test_wait(test_posts_reach, GUINT_TO_POINTER(2));
+	test_settle_ms(1000);
+	g_assert_cmpuint(shim_posts_for("getStatus"), ==, 2);
+	g_assert_nonnull(strstr(((ShimPost *) g_ptr_array_index(shim_posts(),
+				shim_posts()->len - 1))->payload,
+				"\"activeSlot\":1"));
 }
 
 /* --- lpac-backed methods -------------------------------------------------- */
@@ -941,6 +984,7 @@ int main(int argc, char *argv[])
 	TEST_ADD("status/slot_fallback", test_status_slot_fallback, NULL);
 	TEST_ADD("status/no_euicc", test_status_no_euicc, NULL);
 	TEST_ADD("status/changed", test_status_changed, NULL);
+	TEST_ADD("status/unchanged", test_status_unchanged, NULL);
 	TEST_ADD("lpac/profiles", test_profiles, NULL);
 	TEST_ADD("lpac/error", test_lpac_error, NULL);
 	TEST_ADD("lpac/no_result", test_lpac_no_result, NULL);

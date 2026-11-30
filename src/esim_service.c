@@ -59,6 +59,12 @@
  */
 #define OFONO_MODEM_MANAGER_INTERFACE	"org.nemomobile.ofono.ModemManager"
 
+/*
+ * How long SIM property changes are gathered before getStatus subscribers
+ * hear of them: a card coming up changes half a dozen properties at once.
+ */
+#define ESIM_STATUS_SETTLE_MS		300
+
 extern GMainLoop *event_loop;
 
 struct esim_service {
@@ -66,6 +72,8 @@ struct esim_service {
 	GDBusConnection *bus;
 	char *modem;			/* modem exposing EuiccManager */
 	guint prop_watch;
+	guint status_settle;		/* timeout gathering property changes */
+	char *last_status;		/* what getStatus subscribers last got */
 };
 
 struct esim_request {
@@ -284,12 +292,39 @@ static bool esim_get_status(LSHandle *handle, LSMessage *message, void *user_dat
 	return true;
 }
 
+/*
+ * Tells getStatus subscribers, when there is something new to tell.
+ *
+ * A status they already have is not sent again: a subscriber takes every
+ * status as "the card may have changed" and reads the chip info and the
+ * profile list again, two lpac runs with a logical channel each. ofono
+ * changes SIM properties that the status doesn't carry, and on both modems,
+ * so passing every change on made each of them cost two lpac runs.
+ */
 static void esim_post_status(struct esim_service *service)
 {
 	jvalue_ref reply = esim_build_status(service);
+	const char *json = jvalue_stringify(reply);
 
+	if (json && !g_strcmp0(json, service->last_status)) {
+		j_release(&reply);
+		return;
+	}
+
+	g_free(service->last_status);
+	service->last_status = g_strdup(json);
 	luna_service_post_subscription(service->handle, "/", "getStatus", reply);
 	j_release(&reply);
+}
+
+static gboolean esim_status_settled(gpointer user_data)
+{
+	struct esim_service *service = user_data;
+
+	service->status_settle = 0;
+	esim_post_status(service);
+
+	return G_SOURCE_REMOVE;
 }
 
 static void esim_sim_props_changed(GDBusConnection *bus, const char *sender,
@@ -301,8 +336,11 @@ static void esim_sim_props_changed(GDBusConnection *bus, const char *sender,
 	/*
 	 * Slot switches and profile enables both surface here, and both are
 	 * things the UI has to notice - see the card-reset note at the top.
+	 * They come in bursts; one status goes out once a burst is over.
 	 */
-	esim_post_status(service);
+	if (!service->status_settle)
+		service->status_settle = g_timeout_add(ESIM_STATUS_SETTLE_MS,
+						esim_status_settled, service);
 }
 
 /* --- lpac-backed methods ------------------------------------------------- */
@@ -884,6 +922,9 @@ void esim_service_free(struct esim_service *service)
 
 	LSErrorInit(&error);
 
+	if (service->status_settle)
+		g_source_remove(service->status_settle);
+
 	if (service->bus) {
 		if (service->prop_watch)
 			g_dbus_connection_signal_unsubscribe(service->bus,
@@ -897,6 +938,7 @@ void esim_service_free(struct esim_service *service)
 	}
 
 	g_free(service->modem);
+	g_free(service->last_status);
 	g_free(service);
 }
 

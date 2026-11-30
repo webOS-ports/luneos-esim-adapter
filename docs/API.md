@@ -64,8 +64,9 @@ process and replies when it exits, not immediately. `getChipInfo` and
 and can take a minute or more.
 
 **Subscriptions.** `getStatus` accepts `"subscribe": true` and pushes the same
-payload whenever ofono reports a SIM property change — which covers both slot
-switches and profile enables. `downloadProfile` accepts `"subscribe": true` to
+payload when ofono's SIM properties change — which covers both slot switches
+and profile enables. Changes are gathered for 300 ms, and a status the
+subscribers already have is not sent again, so every push is news. `downloadProfile` accepts `"subscribe": true` to
 receive progress.
 
 ```

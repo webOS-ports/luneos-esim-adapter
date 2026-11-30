@@ -61,6 +61,7 @@ guint fake_ofono_reset_calls(FakeOfono *ofono);
 guint fake_ofono_reset_calls_while_busy(FakeOfono *ofono);
 guint fake_ofono_slot_calls(FakeOfono *ofono);
 guint fake_ofono_last_slot(FakeOfono *ofono);
+guint fake_ofono_props_calls(FakeOfono *ofono);
 
 /* SimManager.PropertyChanged on the modem */
 void fake_ofono_emit_property_changed(FakeOfono *ofono);
