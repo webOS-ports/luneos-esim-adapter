@@ -112,7 +112,7 @@ struct esim_request {
 	lpac_result_cb done;		/* answers once lpac has finished */
 	bool progress;			/* passes lpac's steps on */
 	bool retried;			/* lpac has had its second run */
-	int read;			/* enum esim_read, or -1 */
+	int which_read;			/* enum esim_read, or -1 */
 };
 
 static struct esim_request *esim_request_new(struct esim_service *service,
@@ -123,7 +123,7 @@ static struct esim_request *esim_request_new(struct esim_service *service,
 	req->service = service;
 	req->handle = handle;
 	req->message = message;
-	req->read = -1;
+	req->which_read = -1;
 	LSMessageRef(message);
 
 	return req;
@@ -722,7 +722,7 @@ static void esim_read_done(int code, const char *message, jvalue_ref result,
 							void *user_data)
 {
 	struct esim_request *req = user_data;
-	struct esim_read_state *st = &req->service->reads[req->read];
+	struct esim_read_state *st = &req->service->reads[req->which_read];
 	jvalue_ref reply = esim_lpac_build_reply(code, message, result);
 	guint i;
 
@@ -752,10 +752,10 @@ static void esim_read_done(int code, const char *message, jvalue_ref result,
 }
 
 static bool esim_read(struct esim_service *service, LSHandle *handle,
-			LSMessage *message, enum esim_read read,
+			LSMessage *message, enum esim_read which,
 			const char * const *argv)
 {
-	struct esim_read_state *st = &service->reads[read];
+	struct esim_read_state *st = &service->reads[which];
 	gint64 now = g_get_monotonic_time();
 	struct esim_request *req;
 
@@ -783,7 +783,7 @@ static bool esim_read(struct esim_service *service, LSHandle *handle,
 	}
 
 	req = esim_request_new(service, handle, message);
-	req->read = read;
+	req->which_read = which;
 	if (!esim_lpac_start(req, argv, esim_read_done, false)) {
 		luna_service_message_reply_custom_error(handle, message,
 				"Could not run lpac");
@@ -1002,14 +1002,15 @@ static bool esim_profile_action(LSHandle *handle, LSMessage *message,
 
 	{
 		const char * const argv[] = { "profile", action, iccid, NULL };
-		struct esim_request *req;
 
 		if (strcmp(action, "enable") != 0 &&
 				strcmp(action, "disable") != 0) {
 			ret = esim_run_lpac(user_data, handle, message, argv,
 						false);
 		} else {
-			req = esim_request_new(user_data, handle, message);
+			struct esim_request *req = esim_request_new(user_data,
+							handle, message);
+
 			if (!esim_lpac_start(req, argv, esim_switch_lpac_reply,
 						false)) {
 				luna_service_message_reply_custom_error(handle,
