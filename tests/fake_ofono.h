@@ -35,6 +35,14 @@
 
 typedef struct fake_ofono FakeOfono;
 
+/* Logical channels on the card, by number, as the modem has them open */
+#define FAKE_OFONO_CHANNELS	20
+typedef enum fake_channel {
+	FAKE_CHANNEL_CLOSED = 0,
+	FAKE_CHANNEL_ISDR,	/* the eUICC's ISD-R, as lpac leaves it */
+	FAKE_CHANNEL_OTHER,	/* another applet's, e.g. an ISIM's */
+} FakeChannel;
+
 FakeOfono *fake_ofono_start(const char *address);
 void fake_ofono_stop(FakeOfono *ofono);
 
@@ -61,6 +69,14 @@ guint fake_ofono_reset_calls(FakeOfono *ofono);
 guint fake_ofono_reset_calls_while_busy(FakeOfono *ofono);
 guint fake_ofono_slot_calls(FakeOfono *ofono);
 guint fake_ofono_last_slot(FakeOfono *ofono);
+guint fake_ofono_props_calls(FakeOfono *ofono);
+void fake_ofono_set_channel(FakeOfono *ofono, guint channel, FakeChannel kind);
+FakeChannel fake_ofono_channel(FakeOfono *ofono, guint channel);
+guint fake_ofono_apdu_calls(FakeOfono *ofono);
+guint fake_ofono_apdu_calls_while_busy(FakeOfono *ofono);
+void fake_ofono_set_apdu_delay(FakeOfono *ofono, guint ms);
+guint fake_ofono_close_calls(FakeOfono *ofono);
+guint fake_ofono_close_calls_while_busy(FakeOfono *ofono);
 
 /* SimManager.PropertyChanged on the modem */
 void fake_ofono_emit_property_changed(FakeOfono *ofono);

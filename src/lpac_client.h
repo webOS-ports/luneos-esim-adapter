@@ -62,6 +62,16 @@ typedef void (*lpac_progress_cb)(const char *step, void *user_data);
 bool lpac_run(const char * const *argv, lpac_result_cb cb,
               lpac_progress_cb progress_cb, void *user_data);
 
+/*
+ * Holds the queue: no lpac is started until the matching lpac_resume(),
+ * while lpac_run() keeps queueing. For work that needs the card to itself
+ * between two lpac runs - closing a stale channel. Holds nest. A hold taken
+ * from a result callback is in place before the next queued run would
+ * start.
+ */
+void lpac_pause(void);
+void lpac_resume(void);
+
 #endif
 
 // vim:ts=4:sw=4:noexpandtab

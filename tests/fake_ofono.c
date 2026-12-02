@@ -54,6 +54,14 @@ static const char fake_ofono_modem_xml[] =
 	" </interface>"
 	" <interface name='org.ofono.EuiccManager'>"
 	"  <method name='ResetCard'/>"
+	"  <method name='TransmitApdu'>"
+	"   <arg type='i' direction='in'/>"
+	"   <arg type='ay' direction='in'/>"
+	"   <arg type='ay' direction='out'/>"
+	"  </method>"
+	"  <method name='CloseChannel'>"
+	"   <arg type='i' direction='in'/>"
+	"  </method>"
 	" </interface>"
 	"</node>";
 
@@ -82,6 +90,13 @@ struct fake_ofono {
 	guint reset_calls_while_busy;
 	guint slot_calls;
 	guint last_slot;
+	guint props_calls;	/* SimManager.GetProperties */
+	FakeChannel channels[FAKE_OFONO_CHANNELS];	/* by number */
+	guint apdu_calls;
+	guint apdu_calls_while_busy;
+	guint apdu_delay_ms;
+	guint close_calls;
+	guint close_calls_while_busy;
 };
 
 static void fake_ofono_root_call(GDBusConnection *bus, const char *sender,
@@ -138,6 +153,7 @@ static void fake_ofono_modem_call(GDBusConnection *bus, const char *sender,
 	if (!strcmp(method, "GetProperties")) {
 		GVariantBuilder props;
 
+		ofono->props_calls++;
 		g_variant_builder_init(&props, G_VARIANT_TYPE_VARDICT);
 		g_variant_builder_add(&props, "{sv}", "Present",
 					g_variant_new_boolean(TRUE));
@@ -156,7 +172,69 @@ static void fake_ofono_modem_call(GDBusConnection *bus, const char *sender,
 		return;
 	}
 
-	if (!strcmp(method, "SetProperty")) {
+	if (!strcmp(method, "TransmitApdu")) {
+		/*
+		 * The eUICC's answer to GetEuiccData on its ISD-R: the EID in
+		 * BF3E, then 90 00. Anything else answers "no such
+		 * instruction". A channel that isn't open is ofono's failure.
+		 */
+		static const guint8 isdr[] = { 0xBF, 0x3E, 0x12, 0x5A, 0x10,
+			0x89, 0x04, 0x90, 0x32, 0x00, 0x00, 0x00, 0x00,
+			0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x90, 0x00 };
+		static const guint8 other[] = { 0x6D, 0x00 };
+		gint32 session;
+		GVariant *pdu;
+		const guint8 *bytes;
+		gsize len;
+		FakeChannel kind = FAKE_CHANNEL_CLOSED;
+
+		guint delay_ms;
+
+		g_variant_get(params, "(i@ay)", &session, &pdu);
+		bytes = g_variant_get_fixed_array(pdu, &len, 1);
+		ofono->apdu_calls++;
+		if (ofono->busy_file &&
+				g_file_test(ofono->busy_file, G_FILE_TEST_EXISTS))
+			ofono->apdu_calls_while_busy++;
+		delay_ms = ofono->apdu_delay_ms;
+		if (session > 0 && session < FAKE_OFONO_CHANNELS && len > 4 &&
+				bytes[0] == (0x80 | session))
+			kind = ofono->channels[session];
+		g_variant_unref(pdu);
+		pthread_mutex_unlock(&ofono->lock);
+
+		/* A modem's round trip: this thread is ofono's alone */
+		if (delay_ms)
+			g_usleep(delay_ms * 1000);
+
+		if (kind == FAKE_CHANNEL_CLOSED) {
+			g_dbus_method_invocation_return_dbus_error(call,
+					"org.ofono.Error.Failed", "no channel");
+			return;
+		}
+		g_dbus_method_invocation_return_value(call,
+			g_variant_new("(@ay)", g_variant_new_fixed_array(
+				G_VARIANT_TYPE_BYTE,
+				kind == FAKE_CHANNEL_ISDR ? isdr : other,
+				kind == FAKE_CHANNEL_ISDR ? sizeof(isdr) : sizeof(other),
+				1)));
+		return;
+	}
+
+	if (!strcmp(method, "CloseChannel")) {
+		gint32 session;
+
+		g_variant_get(params, "(i)", &session);
+		ofono->close_calls++;
+		if (ofono->busy_file &&
+				g_file_test(ofono->busy_file, G_FILE_TEST_EXISTS))
+			ofono->close_calls_while_busy++;
+		if (session > 0 && session < FAKE_OFONO_CHANNELS &&
+				ofono->channels[session] != FAKE_CHANNEL_CLOSED)
+			ofono->channels[session] = FAKE_CHANNEL_CLOSED;
+		else
+			error = g_strdup("org.ofono.Error.Failed");
+	} else if (!strcmp(method, "SetProperty")) {
 		const char *name;
 		GVariant *value;
 
@@ -267,6 +345,13 @@ static void fake_ofono_defaults(FakeOfono *ofono)
 	ofono->reset_calls_while_busy = 0;
 	ofono->slot_calls = 0;
 	ofono->last_slot = 0;
+	ofono->props_calls = 0;
+	memset(ofono->channels, 0, sizeof(ofono->channels));
+	ofono->apdu_calls = 0;
+	ofono->apdu_calls_while_busy = 0;
+	ofono->apdu_delay_ms = 0;
+	ofono->close_calls = 0;
+	ofono->close_calls_while_busy = 0;
 }
 
 void fake_ofono_reset(FakeOfono *ofono)
@@ -387,6 +472,57 @@ guint fake_ofono_slot_calls(FakeOfono *ofono)
 guint fake_ofono_last_slot(FakeOfono *ofono)
 {
 	return fake_ofono_get(ofono, &ofono->last_slot);
+}
+
+guint fake_ofono_props_calls(FakeOfono *ofono)
+{
+	return fake_ofono_get(ofono, &ofono->props_calls);
+}
+
+void fake_ofono_set_channel(FakeOfono *ofono, guint channel, FakeChannel kind)
+{
+	g_assert_cmpuint(channel, <, FAKE_OFONO_CHANNELS);
+	pthread_mutex_lock(&ofono->lock);
+	ofono->channels[channel] = kind;
+	pthread_mutex_unlock(&ofono->lock);
+}
+
+FakeChannel fake_ofono_channel(FakeOfono *ofono, guint channel)
+{
+	FakeChannel kind;
+
+	g_assert_cmpuint(channel, <, FAKE_OFONO_CHANNELS);
+	pthread_mutex_lock(&ofono->lock);
+	kind = ofono->channels[channel];
+	pthread_mutex_unlock(&ofono->lock);
+	return kind;
+}
+
+guint fake_ofono_apdu_calls(FakeOfono *ofono)
+{
+	return fake_ofono_get(ofono, &ofono->apdu_calls);
+}
+
+guint fake_ofono_apdu_calls_while_busy(FakeOfono *ofono)
+{
+	return fake_ofono_get(ofono, &ofono->apdu_calls_while_busy);
+}
+
+void fake_ofono_set_apdu_delay(FakeOfono *ofono, guint ms)
+{
+	pthread_mutex_lock(&ofono->lock);
+	ofono->apdu_delay_ms = ms;
+	pthread_mutex_unlock(&ofono->lock);
+}
+
+guint fake_ofono_close_calls(FakeOfono *ofono)
+{
+	return fake_ofono_get(ofono, &ofono->close_calls);
+}
+
+guint fake_ofono_close_calls_while_busy(FakeOfono *ofono)
+{
+	return fake_ofono_get(ofono, &ofono->close_calls_while_busy);
 }
 
 static gboolean fake_ofono_emit(gpointer data)
