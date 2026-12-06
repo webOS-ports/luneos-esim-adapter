@@ -32,6 +32,7 @@
  */
 static GQueue lpac_pending = G_QUEUE_INIT;
 static struct lpac_call *lpac_current;
+static guint lpac_paused;	/* lpac_pause() holds */
 
 static gboolean lpac_start(struct lpac_call *call, gboolean report);
 static void lpac_start_next(void);
@@ -235,7 +236,7 @@ static gboolean lpac_start(struct lpac_call *call, gboolean report)
 
 static void lpac_start_next(void)
 {
-	while (!lpac_current) {
+	while (!lpac_current && !lpac_paused) {
 		struct lpac_call *next = g_queue_pop_head(&lpac_pending);
 
 		if (!next)
@@ -270,13 +271,26 @@ bool lpac_run(const char * const *argv, lpac_result_cb cb,
 	for (i = 0; i < n; i++)
 		call->spawn_argv[i + 1] = g_strdup(argv[i]);
 
-	if (lpac_current) {
+	if (lpac_current || lpac_paused) {
 		/* One session at a time - see the note at the top */
 		g_queue_push_tail(&lpac_pending, call);
 		return true;
 	}
 
 	return lpac_start(call, FALSE);
+}
+
+void lpac_pause(void)
+{
+	lpac_paused++;
+}
+
+void lpac_resume(void)
+{
+	g_return_if_fail(lpac_paused > 0);
+
+	if (--lpac_paused == 0)
+		lpac_start_next();
 }
 
 // vim:ts=4:sw=4:noexpandtab

@@ -54,9 +54,23 @@ reach the server", `es9p_authenticate_client` is "the operator would not accept
 this activation code", `es10b_load_bound_profile_package` is "the chip refused
 the profile, most likely out of space".
 
+Every lpac failure is also logged to the journal, as `lpac <command> failed
+(<errorCode>): <errorText> (<errorDetail>)` — the command words only
+(`profile download`), never the arguments, so an activation code does not end
+up in a log.
+
 `errorDetail` is absent when lpac reported no data. Failures raised by the
 service itself carry only `errorText`. Two generic errors can come back from any
 method taking parameters: `"Malformed json."` and `"Invalid parameters."`.
+
+**A stale channel.** `errorText: "euicc_init"` means lpac could not open a
+logical channel to the eUICC's ISD-R. The usual cause is a channel some earlier
+open left behind: ofono gave up on it, the modem opened it anyway, and the
+eUICC allows one. The service then looks for it on channels 1 to 3 — a channel
+that answers GetEuiccData is the ISD-R's — closes it, and runs lpac once more,
+holding back other lpac runs meanwhile. A channel held for another applet (an
+ISIM) is left alone. A download is not run again: the error comes back, and the
+user's next try finds the channel closed.
 
 **Asynchronous methods.** Everything that touches the card runs lpac as a child
 process and replies when it exits, not immediately. `getChipInfo` and
@@ -64,8 +78,9 @@ process and replies when it exits, not immediately. `getChipInfo` and
 and can take a minute or more.
 
 **Subscriptions.** `getStatus` accepts `"subscribe": true` and pushes the same
-payload whenever ofono reports a SIM property change — which covers both slot
-switches and profile enables. `downloadProfile` accepts `"subscribe": true` to
+payload when ofono's SIM properties change — which covers both slot switches
+and profile enables. Changes are gathered for 300 ms, and a status the
+subscribers already have is not sent again, so every push is news. `downloadProfile` accepts `"subscribe": true` to
 receive progress.
 
 ```
@@ -118,6 +133,24 @@ cannot report slots.
 
 Note `simPresent` can be false while an eUICC is perfectly healthy: an eUICC
 with no *enabled* profile presents no UICC application.
+
+## Reading the card: getChipInfo and getProfiles
+
+Both are read whenever a caller looks at the card, and each is an lpac run with
+a logical channel of its own, so the service spares the card:
+
+* A read that arrives while the same read is running joins it and gets its
+  reply; there is one lpac run for all of them.
+* A read that failed is not run again for a while. Until then callers get the
+  same failure at once, with `"retryAfter"`: the seconds until lpac will be
+  tried again. The wait is 10 s, doubling up to 5 minutes while the read keeps
+  failing. A change in `getStatus`, a profile action or slot switch that
+  worked, or a read that worked, starts it over.
+
+```json
+{ "returnValue": false, "errorCode": -1,
+  "errorText": "es10c_get_profiles_info", "retryAfter": 8 }
+```
 
 ## getChipInfo
 
