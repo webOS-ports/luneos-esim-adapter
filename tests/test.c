@@ -1160,27 +1160,40 @@ static void test_slot_no_modem(TestFixture *f, gconstpointer data)
 
 /* --- scanQrCode ----------------------------------------------------------- */
 
-/* An activation code is split into its parts */
+/*
+ * An activation code is split into its parts. Its 4th field is the SM-DP+
+ * OID and its 5th only flags that a confirmation code is needed: the code
+ * itself is never in the QR, so neither may come back as one.
+ */
 static void test_qr(TestFixture *f, gconstpointer data)
 {
-	char *reply = test_call("scanQrCode",
-			"{\"path\":\"LPA:1$smdp.example.com$ABC-123$0000\"}");
-	jvalue_ref obj = test_parse(reply);
+	static const struct {
+		const char *payload;
+		gboolean cc_required;
+	} cases[] = {
+		{ "{\"path\":\"LPA:1$smdp.example.com$ABC-123\"}", FALSE },
+		{ "{\"path\":\"LPA:1$smdp.example.com$ABC-123$\"}", FALSE },
+		{ "{\"path\":\"LPA:1$smdp.example.com$ABC-123$1.2.3\"}", FALSE },
+		/* A real operator QR: no OID, confirmation code required */
+		{ "{\"path\":\"LPA:1$smdp.example.com$ABC-123$$1\"}", TRUE },
+		{ "{\"path\":\"LPA:1$smdp.example.com$ABC-123$1.2.3$1\"}", TRUE },
+		{ "{\"path\":\"LPA:1$smdp.example.com$ABC-123$1.2.3$0\"}", FALSE },
+	};
+	guint i;
 
-	g_assert(test_bool(obj, "returnValue"));
-	test_assert_string(obj, "smdp", "smdp.example.com");
-	test_assert_string(obj, "activationCode", "ABC-123");
-	test_assert_string(obj, "confirmationCode", "0000");
-	j_release(&obj);
-	g_free(reply);
+	for (i = 0; i < G_N_ELEMENTS(cases); i++) {
+		char *reply = test_call("scanQrCode", cases[i].payload);
+		jvalue_ref obj = test_parse(reply);
 
-	reply = test_call("scanQrCode",
-			"{\"path\":\"LPA:1$smdp.example.com$ABC-123$\"}");
-	obj = test_parse(reply);
-	test_assert_string(obj, "activationCode", "ABC-123");
-	g_assert(!test_has(obj, "confirmationCode"));
-	j_release(&obj);
-	g_free(reply);
+		g_assert(test_bool(obj, "returnValue"));
+		test_assert_string(obj, "smdp", "smdp.example.com");
+		test_assert_string(obj, "activationCode", "ABC-123");
+		g_assert(!test_has(obj, "confirmationCode"));
+		g_assert_cmpint(test_bool(obj, "confirmationCodeRequired"), ==,
+				cases[i].cc_required);
+		j_release(&obj);
+		g_free(reply);
+	}
 }
 
 /* Any other QR is passed on, without made-up activation fields */
@@ -1189,6 +1202,8 @@ static void test_qr_other(TestFixture *f, gconstpointer data)
 	static const char * const payloads[] = {
 		"{\"path\":\"https://example.com\"}",
 		"{\"path\":\"LPA:1$only-one\"}",
+		/* An activation code format this service does not know */
+		"{\"path\":\"LPA:2$smdp.example.com$ABC-123\"}",
 	};
 	guint i;
 

@@ -60,8 +60,9 @@ luna://com.webos.service.esim/downloadProfile      (subscribe for progress)
   { smdp, activationCode, confirmationCode? }
   -> progress: { stage: "es9p_initiate_authentication" }, then the final reply
 ```
-An operator's QR code contains `LPA:1$<smdp>$<activationCode>`; the two fields
-come straight out of it. Downloading needs working internet, and an activation
+An operator's QR code contains `LPA:1$<smdp>$<activationCode>`, optionally
+followed by `$<smdpOid>$1` when a confirmation code is needed; the code itself
+is never in the QR, the operator issues it separately. Downloading needs working internet, and an activation
 code can normally only be used once.
 
 ```

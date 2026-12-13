@@ -226,8 +226,10 @@ long one — a dozen round trips to the SM-DP+.
 | `confirmationCode` | string | no | Only if the operator issued one |
 | `subscribe` | boolean | no | Receive progress updates |
 
-An operator's QR code contains `LPA:1$<smdp>$<activationCode>` and optionally
-`$<confirmationCode>`; splitting that string on `$` gives exactly these fields.
+An operator's QR code contains an SGP.22 activation code,
+`LPA:1$<smdp>$<activationCode>[$<smdpOid>[$<confirmationCodeRequired>]]`. The
+confirmation code itself is never in the QR: when the last field is `1` the
+operator issues it separately (by e-mail, SMS or on its web page).
 
 **Progress updates** (subscribers only) name the SGP.22 step in flight:
 
