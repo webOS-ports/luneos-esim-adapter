@@ -1165,25 +1165,27 @@ static void esim_qr_scan_cb(const char *text, const char *error,
 	jobject_put(reply, J_CSTR_TO_JVAL("text"), jstring_create(text));
 
 	/*
-	 * An eSIM QR holds "LPA:1$<smdp>$<matching id>[$<confirmation code>]".
+	 * An eSIM QR holds an SGP.22 activation code:
+	 *   "LPA:1$<smdp>$<matching id>[$<smdp oid>[$<cc required flag>]]"
+	 * The confirmation code itself is never in the QR - the operator hands
+	 * it out separately; the last field only says ("1") that one is needed.
 	 * Split it here so the caller does not have to know the format - and
 	 * so a QR that is not an activation code is reported as such rather
 	 * than silently filling the fields with nonsense.
 	 */
 	if (!strncmp(text, "LPA:", 4)) {
-		char **parts = g_strsplit(text + 4, "$", 4);
+		char **parts = g_strsplit(text + 4, "$", -1);
 		guint n = g_strv_length(parts);
 
-		if (n >= 3) {
+		if (n >= 3 && !strcmp(parts[0], "1")) {
 			jobject_put(reply, J_CSTR_TO_JVAL("smdp"),
 					jstring_create(parts[1]));
 			jobject_put(reply, J_CSTR_TO_JVAL("activationCode"),
 					jstring_create(parts[2]));
-
-			if (n >= 4 && *parts[3])
-				jobject_put(reply,
-					J_CSTR_TO_JVAL("confirmationCode"),
-					jstring_create(parts[3]));
+			jobject_put(reply,
+				J_CSTR_TO_JVAL("confirmationCodeRequired"),
+				jboolean_create(n >= 5 &&
+						!strcmp(parts[4], "1")));
 		}
 
 		g_strfreev(parts);
