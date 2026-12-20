@@ -148,7 +148,16 @@ static void esim_request_free(struct esim_request *req)
  * Settings page showed the wrong slot as active (20 Dec 2026). With more
  * than one, take the one with a card; with none, the lowest path, so the
  * answer doesn't change with ofono's order.
+ *
+ * With both SIMs in use (DSDS) both modems have a card, and only one of
+ * them is the eUICC: the one whose card opens the ISD-R. A plain SIM
+ * refuses it.
  */
+static const guint8 esim_isdr_aid[] = {
+	0xA0, 0x00, 0x00, 0x05, 0x59, 0x10, 0x10, 0xFF,
+	0xFF, 0xFF, 0xFF, 0x89, 0x00, 0x00, 0x01, 0x00
+};
+
 static gboolean esim_modem_has_card(GDBusConnection *bus, const char *path)
 {
 	GVariant *reply, *dict;
@@ -168,6 +177,34 @@ static gboolean esim_modem_has_card(GDBusConnection *bus, const char *path)
 	g_variant_unref(reply);
 
 	return present;
+}
+
+static gboolean esim_modem_has_isdr(GDBusConnection *bus, const char *path)
+{
+	GVariant *reply;
+	gint32 session = 0;
+
+	reply = g_dbus_connection_call_sync(bus, OFONO_SERVICE, path,
+			OFONO_EUICC_MANAGER_INTERFACE, "OpenChannel",
+			g_variant_new("(@ay)", g_variant_new_fixed_array(
+				G_VARIANT_TYPE_BYTE, esim_isdr_aid,
+				sizeof(esim_isdr_aid), 1)),
+			G_VARIANT_TYPE("(i)"), G_DBUS_CALL_FLAGS_NONE,
+			10000, NULL, NULL);
+	if (!reply)
+		return FALSE;
+
+	g_variant_get(reply, "(i)", &session);
+	g_variant_unref(reply);
+
+	reply = g_dbus_connection_call_sync(bus, OFONO_SERVICE, path,
+			OFONO_EUICC_MANAGER_INTERFACE, "CloseChannel",
+			g_variant_new("(i)", session), NULL,
+			G_DBUS_CALL_FLAGS_NONE, 10000, NULL, NULL);
+	if (reply)
+		g_variant_unref(reply);
+
+	return TRUE;
 }
 
 static gboolean esim_modem_has_euicc(GVariant *props)
@@ -224,12 +261,22 @@ static char *esim_find_modem(GDBusConnection *bus)
 	g_variant_unref(reply);
 
 	if (candidates->len > 1) {
+		/* Borrowed from candidates */
+		GPtrArray *cards = g_ptr_array_new();
 		guint i;
 
-		for (i = 0; !found && i < candidates->len; i++) {
+		for (i = 0; i < candidates->len; i++) {
 			if (esim_modem_has_card(bus, candidates->pdata[i]))
-				found = g_strdup(candidates->pdata[i]);
+				g_ptr_array_add(cards, candidates->pdata[i]);
 		}
+		/* Two cards: the eUICC's */
+		for (i = 0; !found && cards->len > 1 && i < cards->len; i++) {
+			if (esim_modem_has_isdr(bus, cards->pdata[i]))
+				found = g_strdup(cards->pdata[i]);
+		}
+		if (!found && cards->len)
+			found = g_strdup(cards->pdata[0]);
+		g_ptr_array_unref(cards);
 	}
 	/* One modem, or none with a card */
 	if (!found) {

@@ -414,6 +414,44 @@ static void test_status_two_modems(TestFixture *f, gconstpointer data)
 	g_free(reply);
 }
 
+/*
+ * Both SIMs in use (DSDS): a plain SIM on /ril_0, listed first, and the
+ * eSIM on /ril_1. The eUICC is the one that opens the ISD-R, and the
+ * channel opened to find out is closed again.
+ */
+static void test_status_two_cards(TestFixture *f, gconstpointer data)
+{
+	char *reply;
+	jvalue_ref obj;
+	guint i;
+
+	fake_ofono_set_empty_modem(env.ofono, TRUE);
+	fake_ofono_set_other_card(env.ofono, TRUE);
+	reply = test_call("getStatus", "{}");
+	obj = test_parse(reply);
+	test_assert_string(obj, "modemPath", FAKE_OFONO_MODEM);
+	g_assert(test_bool(obj, "simPresent"));
+	g_assert_cmpint(test_int(obj, "activeSlot"), ==, 2);
+	g_assert_cmpuint(fake_ofono_open_calls(env.ofono), ==, 2);
+	for (i = 1; i < FAKE_OFONO_CHANNELS; i++)
+		g_assert_cmpint(fake_ofono_channel(env.ofono, i), ==,
+				FAKE_CHANNEL_CLOSED);
+	j_release(&obj);
+	g_free(reply);
+}
+
+/* One card, the other modem empty: no channel opened to choose */
+static void test_status_one_card_no_probe(TestFixture *f,
+						gconstpointer data)
+{
+	char *reply;
+
+	fake_ofono_set_empty_modem(env.ofono, TRUE);
+	reply = test_call("getStatus", "{}");
+	g_assert_cmpuint(fake_ofono_open_calls(env.ofono), ==, 0);
+	g_free(reply);
+}
+
 /* Neither has a card: the lowest path */
 static void test_status_two_modems_no_card(TestFixture *f,
 						gconstpointer data)
@@ -1323,6 +1361,9 @@ int main(int argc, char *argv[])
 	TEST_ADD("status/two_modems", test_status_two_modems, NULL);
 	TEST_ADD("status/two_modems_no_card",
 			test_status_two_modems_no_card, NULL);
+	TEST_ADD("status/two_cards", test_status_two_cards, NULL);
+	TEST_ADD("status/one_card_no_probe", test_status_one_card_no_probe,
+			NULL);
 	TEST_ADD("status/changed", test_status_changed, NULL);
 	TEST_ADD("status/unchanged", test_status_unchanged, NULL);
 	TEST_ADD("lpac/profiles", test_profiles, NULL);

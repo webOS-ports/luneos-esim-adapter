@@ -28,7 +28,8 @@
  *
  * It offers what the adapter uses: Manager.GetModems, the nemo
  * ModemManager.GetAvailableModems, SimManager.GetProperties, SetProperty
- * and PropertyChanged, and EuiccManager.ResetCard.
+ * and PropertyChanged, and EuiccManager.ResetCard, OpenChannel (which
+ * opens the ISD-R), TransmitApdu and CloseChannel.
  */
 
 #define FAKE_OFONO_MODEM	"/ril_1"
@@ -61,6 +62,9 @@ void fake_ofono_set_euicc(FakeOfono *ofono, gboolean euicc);
 void fake_ofono_set_empty_modem(FakeOfono *ofono, gboolean listed);
 /* Whether FAKE_OFONO_MODEM has a card */
 void fake_ofono_set_present(FakeOfono *ofono, gboolean present);
+/* FAKE_OFONO_EMPTY_MODEM gets a plain SIM: a card, but no ISD-R */
+void fake_ofono_set_other_card(FakeOfono *ofono, gboolean card);
+guint fake_ofono_open_calls(FakeOfono *ofono);
 /* 0 leaves CardSlotCount and ActiveCardSlot out, as ofono does with no SIM */
 void fake_ofono_set_slots(FakeOfono *ofono, guint count, guint active);
 /* A D-Bus error name to answer with, or NULL to succeed */
