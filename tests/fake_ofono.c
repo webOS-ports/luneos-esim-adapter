@@ -81,6 +81,8 @@ struct fake_ofono {
 	pthread_cond_t ready_cond;
 	gboolean ready;
 	gboolean euicc;
+	gboolean empty_modem;
+	gboolean present;
 	guint slot_count;
 	guint active_slot;
 	char *reset_error;
@@ -110,9 +112,11 @@ static void fake_ofono_root_call(GDBusConnection *bus, const char *sender,
 		GVariantBuilder modems, props;
 		GVariantBuilder ifaces;
 		gboolean euicc;
+		gboolean empty_modem;
 
 		pthread_mutex_lock(&ofono->lock);
 		euicc = ofono->euicc;
+		empty_modem = ofono->empty_modem;
 		pthread_mutex_unlock(&ofono->lock);
 
 		g_variant_builder_init(&ifaces, G_VARIANT_TYPE_STRING_ARRAY);
@@ -126,6 +130,23 @@ static void fake_ofono_root_call(GDBusConnection *bus, const char *sender,
 					g_variant_builder_end(&ifaces));
 
 		g_variant_builder_init(&modems, G_VARIANT_TYPE("a(oa{sv})"));
+		if (empty_modem) {
+			GVariantBuilder empty_ifaces, empty_props;
+
+			g_variant_builder_init(&empty_ifaces,
+						G_VARIANT_TYPE_STRING_ARRAY);
+			g_variant_builder_add(&empty_ifaces, "s",
+						"org.ofono.SimManager");
+			g_variant_builder_add(&empty_ifaces, "s",
+						"org.ofono.EuiccManager");
+			g_variant_builder_init(&empty_props,
+						G_VARIANT_TYPE_VARDICT);
+			g_variant_builder_add(&empty_props, "{sv}", "Interfaces",
+					g_variant_builder_end(&empty_ifaces));
+			g_variant_builder_add(&modems, "(o@a{sv})",
+					FAKE_OFONO_EMPTY_MODEM,
+					g_variant_builder_end(&empty_props));
+		}
 		g_variant_builder_add(&modems, "(o@a{sv})", FAKE_OFONO_MODEM,
 					g_variant_builder_end(&props));
 
@@ -150,13 +171,36 @@ static void fake_ofono_modem_call(GDBusConnection *bus, const char *sender,
 	char *error = NULL;
 
 	pthread_mutex_lock(&ofono->lock);
+	if (!strcmp(path, FAKE_OFONO_EMPTY_MODEM)) {
+		GVariantBuilder props;
+
+		pthread_mutex_unlock(&ofono->lock);
+		if (strcmp(method, "GetProperties")) {
+			g_dbus_method_invocation_return_dbus_error(call,
+					"org.ofono.Error.NotImplemented",
+					"Not on the modem without a card");
+			return;
+		}
+		g_variant_builder_init(&props, G_VARIANT_TYPE_VARDICT);
+		g_variant_builder_add(&props, "{sv}", "Present",
+					g_variant_new_boolean(FALSE));
+		g_variant_builder_add(&props, "{sv}", "CardSlotCount",
+					g_variant_new_uint32(2));
+		g_variant_builder_add(&props, "{sv}", "ActiveCardSlot",
+					g_variant_new_uint32(1));
+		g_dbus_method_invocation_return_value(call,
+				g_variant_new("(@a{sv})",
+					g_variant_builder_end(&props)));
+		return;
+	}
+
 	if (!strcmp(method, "GetProperties")) {
 		GVariantBuilder props;
 
 		ofono->props_calls++;
 		g_variant_builder_init(&props, G_VARIANT_TYPE_VARDICT);
 		g_variant_builder_add(&props, "{sv}", "Present",
-					g_variant_new_boolean(TRUE));
+					g_variant_new_boolean(ofono->present));
 		g_variant_builder_add(&props, "{sv}", "CardIdentifier",
 				g_variant_new_string("8931087626093906051"));
 		if (ofono->slot_count) {
@@ -302,6 +346,8 @@ static gpointer fake_ofono_thread(gpointer data)
 				&fake_ofono_root_vtable);
 	fake_ofono_register(ofono, FAKE_OFONO_MODEM, fake_ofono_modem_xml,
 				&fake_ofono_modem_vtable);
+	fake_ofono_register(ofono, FAKE_OFONO_EMPTY_MODEM,
+				fake_ofono_modem_xml, &fake_ofono_modem_vtable);
 
 	/* DBUS_NAME_FLAG_DO_NOT_QUEUE; 1 is DBUS_REQUEST_NAME_REPLY_PRIMARY_OWNER */
 	reply = g_dbus_connection_call_sync(ofono->bus, "org.freedesktop.DBus",
@@ -336,6 +382,8 @@ static gpointer fake_ofono_thread(gpointer data)
 static void fake_ofono_defaults(FakeOfono *ofono)
 {
 	ofono->euicc = TRUE;
+	ofono->empty_modem = FALSE;
+	ofono->present = TRUE;
 	ofono->slot_count = 2;
 	ofono->active_slot = 2;
 	g_clear_pointer(&ofono->reset_error, g_free);
@@ -403,6 +451,20 @@ void fake_ofono_stop(FakeOfono *ofono)
 	pthread_cond_destroy(&ofono->ready_cond);
 	pthread_mutex_destroy(&ofono->lock);
 	g_free(ofono);
+}
+
+void fake_ofono_set_empty_modem(FakeOfono *ofono, gboolean listed)
+{
+	pthread_mutex_lock(&ofono->lock);
+	ofono->empty_modem = listed;
+	pthread_mutex_unlock(&ofono->lock);
+}
+
+void fake_ofono_set_present(FakeOfono *ofono, gboolean present)
+{
+	pthread_mutex_lock(&ofono->lock);
+	ofono->present = present;
+	pthread_mutex_unlock(&ofono->lock);
 }
 
 void fake_ofono_set_euicc(FakeOfono *ofono, gboolean euicc)
