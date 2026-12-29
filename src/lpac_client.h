@@ -69,6 +69,14 @@ bool lpac_run(const char * const *argv, lpac_result_cb cb,
  * from a result callback is in place before the next queued run would
  * start.
  */
+/*
+ * The modem lpac is to talk to, its ofono path, as OFONO_MODEM_PATH. Left
+ * to itself lpac's ofono backend takes the first modem with EuiccManager,
+ * which on a phone with a modem for each logical slot need not be the
+ * eUICC's. NULL leaves the choice to lpac again.
+ */
+void lpac_set_modem(const char *path);
+
 void lpac_pause(void);
 void lpac_resume(void);
 

@@ -112,6 +112,7 @@ static const char test_lpac_script[] =
 	"d=\"$LPAC_TEST_DIR\"\n"
 	"mkdir \"$d/running\" 2>/dev/null || echo overlap >> \"$d/overlap\"\n"
 	"printf '%s|%s\\n' \"$LPAC_APDU\" \"$*\" >> \"$d/calls\"\n"
+	"printf '%s\\n' \"$OFONO_MODEM_PATH\" > \"$d/modem\"\n"
 	"[ -f \"$d/sleep\" ] && sleep \"$(cat \"$d/sleep\")\"\n"
 	"if [ -f \"$d/out-once\" ]; then cat \"$d/out-once\"; rm \"$d/out-once\"\n"
 	"elif [ -f \"$d/out\" ]; then cat \"$d/out\"; fi\n"
@@ -440,19 +441,70 @@ static void test_status_two_cards(TestFixture *f, gconstpointer data)
 	g_free(reply);
 }
 
-/* One card, the other modem empty: no channel opened to choose */
-static void test_status_one_card_no_probe(TestFixture *f,
-						gconstpointer data)
+/*
+ * One card, the other modem empty: the card is asked for its ISD-R, which
+ * settles it, and the channel is closed again.
+ */
+static void test_status_one_card_probe(TestFixture *f, gconstpointer data)
 {
 	char *reply;
+	guint i;
 
 	fake_ofono_set_empty_modem(env.ofono, TRUE);
 	reply = test_call("getStatus", "{}");
-	g_assert_cmpuint(fake_ofono_open_calls(env.ofono), ==, 0);
+	g_assert_cmpuint(fake_ofono_open_calls(env.ofono), ==, 1);
+	for (i = 1; i < FAKE_OFONO_CHANNELS; i++)
+		g_assert_cmpint(fake_ofono_channel(env.ofono, i), ==,
+				FAKE_CHANNEL_CLOSED);
 	g_free(reply);
 }
 
-/* Neither has a card: the lowest path */
+/*
+ * A plain SIM on /ril_0 and an eUICC with no profile enabled on /ril_1,
+ * which shows as no card, as a Pixel 9a has them before its first
+ * download: the eUICC is the one that opens the ISD-R, not the one with
+ * the card.
+ */
+static void test_status_blank_euicc(TestFixture *f, gconstpointer data)
+{
+	char *reply;
+	jvalue_ref obj;
+	guint i;
+
+	fake_ofono_set_empty_modem(env.ofono, TRUE);
+	fake_ofono_set_other_card(env.ofono, TRUE);
+	fake_ofono_set_present(env.ofono, FALSE);
+	reply = test_call("getStatus", "{}");
+	obj = test_parse(reply);
+	test_assert_string(obj, "modemPath", FAKE_OFONO_MODEM);
+	g_assert(!test_bool(obj, "simPresent"));
+	g_assert_cmpuint(fake_ofono_open_calls(env.ofono), ==, 2);
+	for (i = 1; i < FAKE_OFONO_CHANNELS; i++)
+		g_assert_cmpint(fake_ofono_channel(env.ofono, i), ==,
+				FAKE_CHANNEL_CLOSED);
+	j_release(&obj);
+	g_free(reply);
+}
+
+/* A plain SIM and no eUICC that answers: the modem with the card */
+static void test_status_card_no_isdr(TestFixture *f, gconstpointer data)
+{
+	char *reply;
+	jvalue_ref obj;
+
+	fake_ofono_set_empty_modem(env.ofono, TRUE);
+	fake_ofono_set_other_card(env.ofono, TRUE);
+	fake_ofono_set_present(env.ofono, FALSE);
+	fake_ofono_set_isdr(env.ofono, FALSE);
+	reply = test_call("getStatus", "{}");
+	obj = test_parse(reply);
+	test_assert_string(obj, "modemPath", FAKE_OFONO_EMPTY_MODEM);
+	g_assert(test_bool(obj, "simPresent"));
+	j_release(&obj);
+	g_free(reply);
+}
+
+/* Neither has a card: the one that opens the ISD-R, a blank eUICC */
 static void test_status_two_modems_no_card(TestFixture *f,
 						gconstpointer data)
 {
@@ -461,6 +513,24 @@ static void test_status_two_modems_no_card(TestFixture *f,
 
 	fake_ofono_set_empty_modem(env.ofono, TRUE);
 	fake_ofono_set_present(env.ofono, FALSE);
+	reply = test_call("getStatus", "{}");
+	obj = test_parse(reply);
+	test_assert_string(obj, "modemPath", FAKE_OFONO_MODEM);
+	g_assert(!test_bool(obj, "simPresent"));
+	j_release(&obj);
+	g_free(reply);
+}
+
+/* Neither has a card and neither opens the ISD-R: the lowest path */
+static void test_status_two_modems_nothing(TestFixture *f,
+						gconstpointer data)
+{
+	char *reply;
+	jvalue_ref obj;
+
+	fake_ofono_set_empty_modem(env.ofono, TRUE);
+	fake_ofono_set_present(env.ofono, FALSE);
+	fake_ofono_set_isdr(env.ofono, FALSE);
 	reply = test_call("getStatus", "{}");
 	obj = test_parse(reply);
 	test_assert_string(obj, "modemPath", FAKE_OFONO_EMPTY_MODEM);
@@ -588,6 +658,30 @@ static void test_profiles(TestFixture *f, gconstpointer data)
 
 	j_release(&obj);
 	g_free(reply);
+}
+
+/*
+ * lpac is told which modem: left to itself it takes the first with
+ * EuiccManager, here the one with the plain SIM.
+ */
+static void test_lpac_modem(TestFixture *f, gconstpointer data)
+{
+	char *reply, *path, *modem = NULL;
+
+	fake_ofono_set_empty_modem(env.ofono, TRUE);
+	fake_ofono_set_other_card(env.ofono, TRUE);
+	fake_ofono_set_present(env.ofono, FALSE);
+	reply = test_call("getStatus", "{}");
+	g_free(reply);
+	test_lpac_ok("[]");
+	reply = test_call("getProfiles", "{}");
+	g_free(reply);
+
+	path = test_file("modem");
+	g_assert(g_file_get_contents(path, &modem, NULL, NULL));
+	g_assert_cmpstr(g_strchomp(modem), ==, FAKE_OFONO_MODEM);
+	g_free(modem);
+	g_free(path);
 }
 
 /* lpac's error comes back with its code, message and data */
@@ -1362,11 +1456,15 @@ int main(int argc, char *argv[])
 	TEST_ADD("status/two_modems_no_card",
 			test_status_two_modems_no_card, NULL);
 	TEST_ADD("status/two_cards", test_status_two_cards, NULL);
-	TEST_ADD("status/one_card_no_probe", test_status_one_card_no_probe,
+	TEST_ADD("status/one_card_probe", test_status_one_card_probe, NULL);
+	TEST_ADD("status/blank_euicc", test_status_blank_euicc, NULL);
+	TEST_ADD("status/card_no_isdr", test_status_card_no_isdr, NULL);
+	TEST_ADD("status/two_modems_nothing", test_status_two_modems_nothing,
 			NULL);
 	TEST_ADD("status/changed", test_status_changed, NULL);
 	TEST_ADD("status/unchanged", test_status_unchanged, NULL);
 	TEST_ADD("lpac/profiles", test_profiles, NULL);
+	TEST_ADD("lpac/modem", test_lpac_modem, NULL);
 	TEST_ADD("lpac/error", test_lpac_error, NULL);
 	TEST_ADD("lpac/no_result", test_lpac_no_result, NULL);
 	TEST_ADD("lpac/missing/getProfiles", test_lpac_missing, "getProfiles");

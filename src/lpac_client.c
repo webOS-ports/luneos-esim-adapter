@@ -186,6 +186,16 @@ static void lpac_child_cb(GPid pid, gint status, gpointer user_data)
  * its caller, still in the call, answers for itself. A queued call has no
  * one else to answer it.
  */
+static char *lpac_modem;
+
+void lpac_set_modem(const char *path)
+{
+	if (g_strcmp0(lpac_modem, path)) {
+		g_free(lpac_modem);
+		lpac_modem = g_strdup(path);
+	}
+}
+
 static gboolean lpac_start(struct lpac_call *call, gboolean report)
 {
 	GError *error = NULL;
@@ -199,6 +209,9 @@ static gboolean lpac_start(struct lpac_call *call, gboolean report)
 	 */
 	envp = g_get_environ();
 	envp = g_environ_setenv(envp, "LPAC_APDU", "ofono", TRUE);
+	if (lpac_modem)
+		envp = g_environ_setenv(envp, "OFONO_MODEM_PATH", lpac_modem,
+				TRUE);
 
 	if (!g_spawn_async_with_pipes(NULL, call->spawn_argv, envp,
 			G_SPAWN_SEARCH_PATH | G_SPAWN_DO_NOT_REAP_CHILD,
