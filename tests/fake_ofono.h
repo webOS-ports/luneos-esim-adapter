@@ -64,6 +64,8 @@ void fake_ofono_set_empty_modem(FakeOfono *ofono, gboolean listed);
 void fake_ofono_set_present(FakeOfono *ofono, gboolean present);
 /* FAKE_OFONO_EMPTY_MODEM gets a plain SIM: a card, but no ISD-R */
 void fake_ofono_set_other_card(FakeOfono *ofono, gboolean card);
+/* Whether FAKE_OFONO_MODEM opens the ISD-R: it does, with or without a card */
+void fake_ofono_set_isdr(FakeOfono *ofono, gboolean isdr);
 guint fake_ofono_open_calls(FakeOfono *ofono);
 /* 0 leaves CardSlotCount and ActiveCardSlot out, as ofono does with no SIM */
 void fake_ofono_set_slots(FakeOfono *ofono, guint count, guint active);

@@ -87,6 +87,7 @@ struct fake_ofono {
 	gboolean euicc;
 	gboolean empty_modem;
 	gboolean other_card;	/* FAKE_OFONO_EMPTY_MODEM has a plain SIM */
+	gboolean isdr;		/* FAKE_OFONO_MODEM opens the ISD-R */
 	gboolean present;
 	guint slot_count;
 	guint active_slot;
@@ -286,6 +287,13 @@ static void fake_ofono_modem_call(GDBusConnection *bus, const char *sender,
 		gint32 session;
 
 		ofono->open_calls++;
+		if (!ofono->isdr) {
+			pthread_mutex_unlock(&ofono->lock);
+			g_dbus_method_invocation_return_dbus_error(call,
+					"org.ofono.Error.Failed",
+					"Operation failed");
+			return;
+		}
 		for (session = 1; session < FAKE_OFONO_CHANNELS &&
 				ofono->channels[session] != FAKE_CHANNEL_CLOSED;
 				session++)
@@ -421,6 +429,7 @@ static void fake_ofono_defaults(FakeOfono *ofono)
 	ofono->euicc = TRUE;
 	ofono->empty_modem = FALSE;
 	ofono->other_card = FALSE;
+	ofono->isdr = TRUE;
 	ofono->open_calls = 0;
 	ofono->present = TRUE;
 	ofono->slot_count = 2;
@@ -496,6 +505,13 @@ void fake_ofono_set_empty_modem(FakeOfono *ofono, gboolean listed)
 {
 	pthread_mutex_lock(&ofono->lock);
 	ofono->empty_modem = listed;
+	pthread_mutex_unlock(&ofono->lock);
+}
+
+void fake_ofono_set_isdr(FakeOfono *ofono, gboolean isdr)
+{
+	pthread_mutex_lock(&ofono->lock);
+	ofono->isdr = isdr;
 	pthread_mutex_unlock(&ofono->lock);
 }
 

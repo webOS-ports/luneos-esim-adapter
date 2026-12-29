@@ -146,12 +146,18 @@ static void esim_request_free(struct esim_request *req)
  * logical slot at a time, /ril_1 came first after an ofono restart: no card,
  * ActiveCardSlot 1, while the eSIM was live on /ril_0 in slot 2, so the
  * Settings page showed the wrong slot as active (20 Dec 2026). With more
- * than one, take the one with a card; with none, the lowest path, so the
- * answer doesn't change with ofono's order.
+ * than one, take the one whose card opens the ISD-R: only the eUICC does,
+ * a plain SIM refuses it. That is also how the eUICC is told from the SIM
+ * with both in use (DSDS).
  *
- * With both SIMs in use (DSDS) both modems have a card, and only one of
- * them is the eUICC: the one whose card opens the ISD-R. A plain SIM
- * refuses it.
+ * An eUICC with no profile enabled shows as no card. On a Pixel 9a with a
+ * SIM in the tray on /ril_0 and nothing on the eUICC yet, on /ril_1, the
+ * modem with the card was the wrong one, and no first profile could be
+ * downloaded: "lpac profile download failed (-1): euicc_init" (29 Dec
+ * 2026). So when no card opens the ISD-R, the modems without a card are
+ * asked too. If none does, it is the first with a card, or with no card
+ * anywhere the lowest path, so the answer doesn't change with ofono's
+ * order.
  */
 static const guint8 esim_isdr_aid[] = {
 	0xA0, 0x00, 0x00, 0x05, 0x59, 0x10, 0x10, 0xFF,
@@ -263,20 +269,29 @@ static char *esim_find_modem(GDBusConnection *bus)
 	if (candidates->len > 1) {
 		/* Borrowed from candidates */
 		GPtrArray *cards = g_ptr_array_new();
+		GPtrArray *empty = g_ptr_array_new();
 		guint i;
 
 		for (i = 0; i < candidates->len; i++) {
 			if (esim_modem_has_card(bus, candidates->pdata[i]))
 				g_ptr_array_add(cards, candidates->pdata[i]);
+			else
+				g_ptr_array_add(empty, candidates->pdata[i]);
 		}
-		/* Two cards: the eUICC's */
-		for (i = 0; !found && cards->len > 1 && i < cards->len; i++) {
+		/* The eUICC's card */
+		for (i = 0; !found && i < cards->len; i++) {
 			if (esim_modem_has_isdr(bus, cards->pdata[i]))
 				found = g_strdup(cards->pdata[i]);
+		}
+		/* An eUICC with no profile enabled */
+		for (i = 0; !found && i < empty->len; i++) {
+			if (esim_modem_has_isdr(bus, empty->pdata[i]))
+				found = g_strdup(empty->pdata[i]);
 		}
 		if (!found && cards->len)
 			found = g_strdup(cards->pdata[0]);
 		g_ptr_array_unref(cards);
+		g_ptr_array_unref(empty);
 	}
 	/* One modem, or none with a card */
 	if (!found) {
@@ -344,6 +359,7 @@ static jvalue_ref esim_build_status(struct esim_service *service)
 
 	g_free(service->modem);
 	service->modem = service->bus ? esim_find_modem(service->bus) : NULL;
+	lpac_set_modem(service->modem);
 
 	jobject_put(reply, J_CSTR_TO_JVAL("returnValue"), jboolean_create(true));
 	jobject_put(reply, J_CSTR_TO_JVAL("available"),
@@ -1394,6 +1410,7 @@ struct esim_service *esim_service_create(void)
 		g_warning("Could not connect to the system bus");
 	} else {
 		service->modem = esim_find_modem(service->bus);
+		lpac_set_modem(service->modem);
 
 		service->prop_watch = g_dbus_connection_signal_subscribe(
 				service->bus, OFONO_SERVICE,
@@ -1450,6 +1467,7 @@ void esim_service_free(struct esim_service *service)
 		}
 	}
 
+	lpac_set_modem(NULL);
 	g_free(service->modem);
 	g_free(service->last_status);
 	g_free(service);
